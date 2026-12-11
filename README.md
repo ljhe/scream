@@ -200,21 +200,27 @@ func TestExample(t *testing.T) {
 
 ## 日志配置
 
-日志基于 [Uber Zap](https://github.com/uber-go/zap)，封装在 `3rd/log`。
+日志基于 [Uber Zap](https://github.com/uber-go/zap)，封装在 `3rd/log`。优化说明和压测结果见 [3rd/log/OPTIMIZATION.md](3rd/log/OPTIMIZATION.md)。
 
-### 打印调用位置（文件名 + 行号）
+`NewDefaultLogger` 会为 `InfoF` / `WarnF` 等包级函数打开 caller，并跳过封装层。业务代码直接打日志即可，不必再传 `WithCallerSkip`。
 
 ```go
-logger, err := log.NewDefaultLogger(
-    log.WithCallerSkip(2), // 通过 InfoF/WarnF 等封装调用时需设为 2
-)
+logger, err := log.NewDefaultLogger()
+if err != nil {
+    panic(err)
+}
+defer logger.Sync()
+
+log.InfoF("node %s listen %s", nodeID, addr)
 ```
 
 | 参数 | 说明 |
 |------|------|
-| `WithCaller(true)` | 开启调用位置（`NewDefaultLogger` 对 Text 日志默认已开启） |
+| `WithCaller(true)` | 开启调用位置。`NewDefaultLogger` 已经为包级函数打开 |
 | `WithCallerFunc(true)` | 同时打印函数名，如 `main.go:42 Foo()` |
-| `WithCallerSkip(n)` | 跳过 n 层调用栈，修正封装函数导致的定位偏移 |
+| `WithCallerSkip(n)` | 再包一层时才需要调整。包级函数使用的跳过层数是 3 |
+| `WithJSONFile(true)` | 额外写一份 JSON 文件，供 `InfoKV` / `DebugKV` 使用 |
+| `WithLevel` | 初始级别。运行中用 `log.SetLevel` 修改 |
 
 ---
 
