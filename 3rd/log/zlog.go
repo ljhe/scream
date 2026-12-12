@@ -77,7 +77,7 @@ func NewDefaultLogger(opts ...Option) (*DefaultLogger, error) {
 	}
 
 	level := zap.NewAtomicLevelAt(base.Level)
-	textSink, err := newSink(level, cloneOpts(opts, WithSuffix(SuffixText), WithCaller(true), WithCallerSkip(helperCallerSkip))...)
+	textSink, err := newSink(level, cloneOpts(opts, WithSuffix(SuffixText))...)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func NewDefaultLogger(opts ...Option) (*DefaultLogger, error) {
 		sinks: []*logSink{textSink},
 	}
 	if base.JSONFile {
-		jsonSink, jsonErr := newSink(level, cloneOpts(opts, WithSuffix(SuffixJson), WithCaller(true), WithCallerSkip(helperCallerSkip))...)
+		jsonSink, jsonErr := newSink(level, cloneOpts(opts, WithSuffix(SuffixJson))...)
 		if jsonErr != nil {
 			_ = textSink.close()
 			return nil, jsonErr
@@ -162,20 +162,4 @@ func cloneOpts(opts []Option, extra ...Option) []Option {
 	out = append(out, opts...)
 	out = append(out, extra...)
 	return out
-}
-
-var (
-	retainedMu sync.Mutex
-	retained   []*logSink
-)
-
-// retainSink keeps NewLogger flushes alive for the process lifetime.
-// NewDefaultLogger owns its sinks and stops them in Sync.
-func retainSink(sink *logSink) {
-	if sink == nil {
-		return
-	}
-	retainedMu.Lock()
-	retained = append(retained, sink)
-	retainedMu.Unlock()
 }

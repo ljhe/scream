@@ -202,10 +202,12 @@ func TestExample(t *testing.T) {
 
 日志基于 [Uber Zap](https://github.com/uber-go/zap)，封装在 `3rd/log`。优化说明和压测结果见 [3rd/log/OPTIMIZATION.md](3rd/log/OPTIMIZATION.md)。
 
-`NewDefaultLogger` 会为 `InfoF` / `WarnF` 等包级函数打开 caller，并跳过封装层。业务代码直接打日志即可，不必再传 `WithCallerSkip`。
+`NewDefaultLogger` 会为包级日志函数打开 caller，并跳过封装层。业务代码直接打日志即可，不必再传 `WithCallerSkip`。未指定 XML 配置路径时，日志模块使用代码中的默认值。
 
 ```go
-logger, err := log.NewDefaultLogger()
+logger, err := log.NewDefaultLogger(
+    log.WithConfigPath("3rd/log/config.xml"),
+)
 if err != nil {
     panic(err)
 }
@@ -221,6 +223,13 @@ log.InfoF("node %s listen %s", nodeID, addr)
 | `WithCallerSkip(n)` | 再包一层时才需要调整。包级函数使用的跳过层数是 3 |
 | `WithJSONFile(true)` | 额外写一份 JSON 文件，供 `InfoKV` / `DebugKV` 使用 |
 | `WithLevel` | 初始级别。运行中用 `log.SetLevel` 修改 |
+| `WithConfigPath(path)` | 显式加载 XML 配置。XML 中存在的值优先于传入的 Option |
+
+`config.xml` 的路径按进程当前工作目录解析。没有传 `WithConfigPath` 时不会自动查找或加载配置文件。配置文件读取或解析失败时 logger 初始化会返回错误。
+
+`jsonFile` 控制是否创建额外的 JSON logger。启用后，`InfoKV` / `DebugKV` 等结构化日志会写入 JSON 文件；普通的 `InfoF` / `WarnF` 等格式化日志仍写入 text 文件。XML 中不配置全局 `suffix`，默认 logger 会为 text 和 JSON sink 分别使用 `.log` 与 `.json`。
+
+控制台输出开启且标准输出连接到终端时，控制台会使用彩色 text 格式；文件仍按各自 sink 的编码格式写入。通过 `go test -v` 查看日志时，测试运行器通常会捕获标准输出，因此不会显示颜色。
 
 ---
 

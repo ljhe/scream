@@ -1,3 +1,35 @@
-<xml>
-    // TODO 将参数写入xml文件 并添加对应的注释 优化从xml文件读取配置 如果没有就读代码中默认的配置
-</xml>
+<?xml version="1.0" encoding="UTF-8"?>
+<config>
+    <!-- 单个日志文件的最大大小 单位为 MiB 未单独设置 rotationSize 时会映射为轮转大小 -->
+    <maxSize>1024</maxSize>
+    <!-- 日志保留天数 这是兼容用的 MaxAge 参数 -->
+    <maxAge>30</maxAge>
+    <!-- 设置后按文件数量保留日志 并替代默认的七天保留策略 -->
+    <!-- <maxBackups>30</maxBackups> -->
+    <!-- 是否使用 gzip 压缩已轮转的日志文件 -->
+    <compress>false</compress>
+    <!-- 是否同时将日志写入标准输出 -->
+    <outStd>true</outStd>
+    <!-- 是否额外创建 JSON 日志文件 用于记录结构化键值日志 -->
+    <jsonFile>true</jsonFile>
+    <!-- 最低日志级别为 debug info warn error dpanic panic 或 fatal -->
+    <level>debug</level>
+    <!-- 是否在每条日志中包含源文件名和行号 -->
+    <caller>true</caller>
+    <!-- 是否在调用方信息中包含简短的函数名 -->
+    <callerFunc>false</callerFunc>
+    <!-- 记录调用方信息时额外跳过的堆栈层数 -->
+    <callerSkip>3</callerSkip>
+    <!-- rotatelogs 文件名格式 支持 %Y%m%d%H 等 strftime 时间格式标记 -->
+    <globPattern>./logs/scream.%Y%m%d%H</globPattern>
+    <!-- 可选的符号链接 指向当前正在写入的日志文件 -->
+    <linkName></linkName>
+    <!-- 日志轮转阈值 单位为字节 设置后优先于 maxSize -->
+    <!-- <rotationSize>1073741824</rotationSize> -->
+    <!-- 日志轮转间隔 使用 Go 时长格式 例如 1h -->
+    <rotationTime>1h</rotationTime>
+    <!-- 日志保留时长 使用 Go 时长格式 不能与 rotationCount 同时设置 -->
+    <!-- <logMaxAge>168h</logMaxAge> -->
+    <!-- 轮转后保留的文件数量 不能与 logMaxAge 同时设置 -->
+    <!-- <rotationCount>30</rotationCount> -->
+</config>

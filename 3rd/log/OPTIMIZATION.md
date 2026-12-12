@@ -8,6 +8,7 @@
 - 进程 logger 在 `init` 之后即可调用。`NewDefaultLogger` 之前的日志写到 stderr，不会因为空指针 panic。
 - `InfoF`、`WarnF`、`ErrorF`、`DebugF`、`PanicF` 先判断级别，关闭的级别不再 `fmt.Sprintf`。`Panic` 及以上仍然总是执行。
 - 去掉了 Warn/Error 额外的 `fmt.Printf`。控制台不再出现一条没有时间和 caller 的重复行，Warn 也不会把终端颜色留在后面的输出上。标准输出是终端时，只有控制台那一路使用颜色，文件里不写 ANSI。
+- 控制台输出与文件编码分开处理。标准输出是终端且启用了 `OutStd` 时，控制台使用彩色 text 编码；日志文件仍按各自 sink 使用 text 或 JSON 编码。`go test -v` 捕获标准输出时通常不会被识别为终端，因此不会显示颜色。
 - Error 及以上的栈改为 `zap.AddStacktrace`。栈从业务调用点开始。
 - `NewDefaultLogger` 为包级函数打开 caller，并跳过 3 层封装。自定义的 `file:line` 格式在创建 encoder 之前设置，因此会生效。
 - 文件写入经过 256KB 缓冲，最长 1 秒刷盘。崩溃时最多丢掉缓冲区里尚未刷出的记录。退出前调用 `Sync`，它会刷盘、停掉后台刷新，并关闭滚动文件。`Sync` 现在返回 `error`，可以多次调用。
@@ -17,15 +18,16 @@
 - `WithMaxSize` 的单位是 MB，会写入 `RotationSize`。`WithMaxBackups` 或 `WithRotationCount` 切换为按个数保留，此时不再叠加按天保留。`WithMaxAge` 是按时间保留。天数和个数不能同时大于 0，rotatelogs 不支持这种组合。两者都没设置时保留 7 天。
 - `WithCompress(true)` 会在文件被滚走之后 gzip 旧文件。Windows 上删除源文件前会先关闭句柄。
 - 默认不创建 symlink。Windows 上创建 symlink 通常需要额外权限。
+- `WithConfigPath` 可选加载 XML 配置。未设置路径时使用代码默认值和传入的 Option；设置路径后，XML 中存在的值覆盖 Option。配置路径按进程当前工作目录解析，文件读取或解析失败会返回错误。XML 不提供全局 suffix，`NewDefaultLogger` 会分别使用 `.log` 和 `.json`。
 
 ## 调用方式
 
 ```go
 logger, err := log.NewDefaultLogger(
+    log.WithConfigPath("3rd/log/config.xml"),
     log.WithGlobPattern("./logs/scream.%Y%m%d%H"),
     log.WithLevel(zapcore.InfoLevel),
     log.WithMaxSize(256),          // 256MB 后按大小滚动
-    log.WithJSONFile(false),
 )
 if err != nil {
     panic(err)
@@ -37,7 +39,15 @@ log.InfoKV("node ready", zap.String("node", nodeID))
 log.SetLevel(zapcore.DebugLevel)
 ```
 
-直接使用 `NewLogger` 时，后台刷新会保留到进程退出。进程级日志用 `NewDefaultLogger`，并在退出时 `Sync`。
+进程级日志使用 `NewDefaultLogger`，并在退出时调用 `Sync` 刷出缓冲并关闭文件。
+
+显式加载配置文件的测试示例：
+
+```text
+go test -v -run '^TestLoadConfigAndPrintLogs$' ./3rd/log
+```
+
+该用例会加载 `3rd/log/config.xml`，把日志写到标准输出和配置指定的 `./logs` 目录。使用 `-v` 可以查看测试输出；测试输出被捕获时通常不带终端颜色。
 
 ## 压测
 

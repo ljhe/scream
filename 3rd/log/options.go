@@ -1,10 +1,12 @@
 package log
 
 import (
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -18,7 +20,7 @@ const (
 	DefaultCompress        = false
 	DefaultOutStd          = true
 	DefaultTimestampFormat = "2006-01-02 15:04:05.000"
-	DefaultLevel           = zapcore.InfoLevel
+	DefaultLevel           = zapcore.DebugLevel
 
 	// rotatelogs defaults.
 	RotateDefaultRotationSize  = 1 * 1024 * 1024 * 1024 // 1 GiB
@@ -37,6 +39,7 @@ const (
 )
 
 type Options struct {
+	ConfigPath  string                 // optional XML file whose values override the other options
 	Suffix      string                 // file suffix, for example .log or .json
 	MaxSize     int                    // max file size in MB, mapped onto RotationSize
 	MaxAge      int                    // days to keep files when LogMaxAge is still unset
@@ -90,9 +93,9 @@ func NewOptions(opts ...Option) (*Options, error) {
 			EncodeCaller:  zapcore.ShortCallerEncoder,
 		},
 		Level:         DefaultLevel,
-		Caller:        false,
+		Caller:        true,
 		CallerFunc:    false,
-		CallerSkip:    0,
+		CallerSkip:    helperCallerSkip,
 		GlobPattern:   defaultGlobPattern,
 		LinkName:      "",
 		RotationSize:  RotateDefaultRotationSize,
@@ -106,10 +109,120 @@ func NewOptions(opts ...Option) (*Options, error) {
 			return nil, err
 		}
 	}
+	if opt.ConfigPath != "" {
+		if err := loadXMLConfig(opt.ConfigPath, opt); err != nil {
+			return nil, err
+		}
+	}
 	if err := opt.resolve(); err != nil {
 		return nil, err
 	}
 	return opt, nil
+}
+
+// WithConfigPath selects an optional XML configuration file. Values present in
+// that file override values supplied by other options.
+func WithConfigPath(path string) Option {
+	return func(o *Options) error { o.ConfigPath = path; return nil }
+}
+
+type xmlOptions struct {
+	XMLName       xml.Name `xml:"config"`
+	MaxSize       *int     `xml:"maxSize"`
+	MaxAge        *int     `xml:"maxAge"`
+	MaxBackups    *int     `xml:"maxBackups"`
+	Compress      *bool    `xml:"compress"`
+	OutStd        *bool    `xml:"outStd"`
+	JSONFile      *bool    `xml:"jsonFile"`
+	Level         string   `xml:"level"`
+	Caller        *bool    `xml:"caller"`
+	CallerFunc    *bool    `xml:"callerFunc"`
+	CallerSkip    *int     `xml:"callerSkip"`
+	GlobPattern   string   `xml:"globPattern"`
+	LinkName      string   `xml:"linkName"`
+	RotationSize  *int64   `xml:"rotationSize"`
+	RotationTime  string   `xml:"rotationTime"`
+	LogMaxAge     string   `xml:"logMaxAge"`
+	RotationCount *uint    `xml:"rotationCount"`
+}
+
+func loadXMLConfig(file string, o *Options) error {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return fmt.Errorf("log: read config %q: %w", file, err)
+	}
+	var c xmlOptions
+	if err := xml.Unmarshal(b, &c); err != nil {
+		return fmt.Errorf("log: parse config %q: %w", file, err)
+	}
+	if c.MaxSize != nil {
+		o.MaxSize = *c.MaxSize
+		o.RotationSize = int64(*c.MaxSize) * 1024 * 1024
+	}
+	if c.MaxAge != nil {
+		o.MaxAge = *c.MaxAge
+		o.LogMaxAge = 0
+	}
+	if c.MaxBackups != nil {
+		o.MaxBackups = *c.MaxBackups
+		o.RotationCount = uint(*c.MaxBackups)
+		o.MaxAge = 0
+		o.LogMaxAge = 0
+	}
+	if c.Compress != nil {
+		o.Compress = *c.Compress
+	}
+	if c.OutStd != nil {
+		o.OutStd = *c.OutStd
+	}
+	if c.JSONFile != nil {
+		o.JSONFile = *c.JSONFile
+	}
+	if level := strings.TrimSpace(c.Level); level != "" {
+		if err := o.Level.UnmarshalText([]byte(level)); err != nil {
+			return fmt.Errorf("log: invalid level %q: %w", c.Level, err)
+		}
+	}
+	if c.Caller != nil {
+		o.Caller = *c.Caller
+	}
+	if c.CallerFunc != nil {
+		o.CallerFunc = *c.CallerFunc
+	}
+	if c.CallerSkip != nil {
+		o.CallerSkip = *c.CallerSkip
+	}
+	if c.GlobPattern != "" {
+		o.GlobPattern = c.GlobPattern
+	}
+	if c.LinkName != "" {
+		o.LinkName = c.LinkName
+	}
+	if c.RotationSize != nil {
+		o.RotationSize = *c.RotationSize
+	}
+	if c.RotationTime != "" {
+		d, err := time.ParseDuration(c.RotationTime)
+		if err != nil {
+			return fmt.Errorf("log: invalid RotationTime: %w", err)
+		}
+		o.RotationTime = d
+	}
+	if c.LogMaxAge != "" {
+		d, err := time.ParseDuration(c.LogMaxAge)
+		if err != nil {
+			return fmt.Errorf("log: invalid LogMaxAge: %w", err)
+		}
+		o.LogMaxAge = d
+		o.RotationCount = 0
+	}
+	if c.RotationCount != nil {
+		o.RotationCount = *c.RotationCount
+		if *c.RotationCount > 0 {
+			o.LogMaxAge = 0
+		}
+	}
+	return nil
 }
 
 // resolve maps the lumberjack-style fields onto rotatelogs and rejects the combinations rotatelogs cannot honor.
@@ -316,22 +429,6 @@ func WithCallerSkip(c int) Option {
 	}
 }
 
-// NewLogger builds one zap logger.
-// Prefer NewDefaultLogger for the process-wide helpers.
-// The background flush for this logger runs until process exit.
-func NewLogger(opts ...Option) (*zap.Logger, error) {
-	base, err := NewOptions(opts...)
-	if err != nil {
-		return nil, err
-	}
-	sink, err := newSink(zap.NewAtomicLevelAt(base.Level), opts...)
-	if err != nil {
-		return nil, err
-	}
-	retainSink(sink)
-	return sink.logger, nil
-}
-
 func newSink(level zap.AtomicLevel, opts ...Option) (*logSink, error) {
 	options, err := NewOptions(opts...)
 	if err != nil {
@@ -359,7 +456,7 @@ func newSink(level zap.AtomicLevel, opts ...Option) (*logSink, error) {
 
 	fileEncoder := newEncoder(options.Suffix, *options.EncoderConf)
 	var core zapcore.Core
-	if options.OutStd && options.Suffix == SuffixText && isTerminal(os.Stdout) {
+	if options.OutStd && isTerminal(os.Stdout) {
 		consoleCfg := *options.EncoderConf
 		consoleCfg.EncodeLevel = zapcore.CapitalColorLevelEncoder
 		fileCore := zapcore.NewCore(fileEncoder, fileBuffer, level)
