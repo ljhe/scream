@@ -2,7 +2,9 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,125 +12,261 @@ import (
 	"go.etcd.io/etcd/client/v3"
 )
 
-var etcdDiscovery *ServiceDiscovery
+const (
+	defaultDialTimeout      = 3 * time.Second
+	defaultOperationTimeout = 5 * time.Second
+	defaultLeaseTTL         = 10
+)
 
+var (
+	ErrClientUnavailable = errors.New("etcd: service discovery client is unavailable")
+	ErrClosed            = errors.New("etcd: service discovery is closed")
+	ErrAlreadyRegistered = errors.New("etcd: service key already exists")
+	ErrKeyNotFound       = errors.New("etcd: service key not found")
+)
+
+// ServiceDiscovery owns an etcd client and the leases and watches created through it.
 type ServiceDiscovery struct {
-	Cli    *clientv3.Client
-	KV     clientv3.KV
-	config clientv3.Config
-	mu     sync.RWMutex
+	Cli *clientv3.Client
+	KV  clientv3.KV
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	leases    map[clientv3.LeaseID]leaseInfo
+	closeOnce sync.Once
+	closeErr  error
 }
 
+type leaseInfo struct {
+	key    string
+	cancel context.CancelFunc
+}
+
+// NewServiceDiscovery creates an independent etcd client.
 func NewServiceDiscovery(addr string) (*ServiceDiscovery, error) {
-	etcdDiscovery = &ServiceDiscovery{
-		config: clientv3.Config{
-			Endpoints:   []string{addr},
-			DialTimeout: 3 * time.Second,
-		},
+	if strings.TrimSpace(addr) == "" {
+		return nil, fmt.Errorf("etcd: endpoint must not be empty")
 	}
-	cli, err := clientv3.New(etcdDiscovery.config)
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{addr},
+		DialTimeout: defaultDialTimeout,
+	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("etcd: create client: %w", err)
 	}
-	etcdDiscovery.KV = clientv3.NewKV(cli)
-	etcdDiscovery.Cli = cli
-	return etcdDiscovery, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	sd := &ServiceDiscovery{
+		Cli:    cli,
+		KV:     clientv3.NewKV(cli),
+		ctx:    ctx,
+		cancel: cancel,
+		leases: make(map[clientv3.LeaseID]leaseInfo),
+	}
+	return sd, nil
 }
 
-func InitServiceDiscovery(addr string) error {
-	if GetEtcdDiscovery() != nil {
+// Close stops keepalives and watches, revokes registered leases, and closes the client.
+func (sd *ServiceDiscovery) Close() error {
+	if sd == nil {
 		return nil
 	}
-	_, err := NewServiceDiscovery(addr)
-	return err
+	sd.closeOnce.Do(func() {
+		sd.mu.Lock()
+		leases := make([]clientv3.LeaseID, 0, len(sd.leases))
+		for id, lease := range sd.leases {
+			lease.cancel()
+			leases = append(leases, id)
+			delete(sd.leases, id)
+		}
+		if sd.cancel != nil {
+			sd.cancel()
+		}
+		sd.mu.Unlock()
+
+		if sd.Cli != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
+			for _, id := range leases {
+				_, err := sd.Cli.Revoke(ctx, id)
+				if err != nil {
+					sd.closeErr = errors.Join(sd.closeErr, fmt.Errorf("etcd: revoke lease %d: %w", id, err))
+				}
+			}
+			cancel()
+			if err := sd.Cli.Close(); err != nil {
+				sd.closeErr = errors.Join(sd.closeErr, err)
+			}
+		}
+	})
+	return sd.closeErr
 }
 
-func GetEtcdDiscovery() *ServiceDiscovery {
-	return etcdDiscovery
-}
-
+// RegisterService registers a key with a lease and keeps the lease alive until Close.
 func (sd *ServiceDiscovery) RegisterService(key, val string) error {
-	leaseResp, err := sd.Cli.Grant(context.TODO(), 3)
-	if err != nil {
-		return err
-	}
-
-	ctx, cancel := context.WithTimeout(context.TODO(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
 	defer cancel()
-	rsp, err := sd.KV.Put(ctx, key, val, clientv3.WithLease(leaseResp.ID))
-	if err != nil {
+	return sd.RegisterServiceContext(ctx, key, val)
+}
+
+// RegisterServiceContext registers a key using ctx for the etcd operations.
+func (sd *ServiceDiscovery) RegisterServiceContext(ctx context.Context, key, val string) error {
+	return sd.registerServiceContext(ctx, key, val, defaultLeaseTTL)
+}
+
+func (sd *ServiceDiscovery) registerServiceContext(ctx context.Context, key, val string, ttl int64) error {
+	if err := sd.validate(ctx, key); err != nil {
 		return err
+	}
+	if ttl <= 0 {
+		return fmt.Errorf("etcd: lease ttl must be greater than zero")
+	}
+	lease, err := sd.Cli.Grant(ctx, ttl)
+	if err != nil {
+		return fmt.Errorf("etcd: grant lease for %q: %w", key, err)
 	}
 
-	ch, err := sd.Cli.KeepAlive(context.Background(), leaseResp.ID)
+	put, err := sd.Cli.Txn(ctx).
+		If(clientv3.Compare(clientv3.Version(key), "=", 0)).
+		Then(clientv3.OpPut(key, val, clientv3.WithLease(lease.ID))).
+		Commit()
 	if err != nil {
-		return err
+		sd.revokeLease(lease.ID)
+		return fmt.Errorf("etcd: register key %q: %w", key, err)
 	}
-	go func() {
-		for resp := range ch {
-			if resp == nil {
-				// 租约已失效
-				log.InfoF("etcd keep alive channel closed")
+	if !put.Succeeded {
+		sd.revokeLease(lease.ID)
+		return fmt.Errorf("%w: %s", ErrAlreadyRegistered, key)
+	}
+
+	keepAliveCtx, keepAliveCancel := context.WithCancel(sd.ctx)
+	ch, err := sd.Cli.KeepAlive(keepAliveCtx, lease.ID)
+	if err != nil {
+		keepAliveCancel()
+		sd.revokeLease(lease.ID)
+		return fmt.Errorf("etcd: keep lease %d alive: %w", lease.ID, err)
+	}
+	sd.mu.Lock()
+	select {
+	case <-sd.ctx.Done():
+		sd.mu.Unlock()
+		keepAliveCancel()
+		sd.revokeLease(lease.ID)
+		return ErrClosed
+	default:
+		sd.leases[lease.ID] = leaseInfo{key: key, cancel: keepAliveCancel}
+	}
+	sd.mu.Unlock()
+
+	go sd.monitorKeepAlive(lease.ID, keepAliveCtx, ch)
+	log.InfoF("etcd register ok. key=%s leaseid=%d", key, lease.ID)
+	return nil
+}
+
+func (sd *ServiceDiscovery) monitorKeepAlive(id clientv3.LeaseID, ctx context.Context, ch <-chan *clientv3.LeaseKeepAliveResponse) {
+	defer func() {
+		sd.mu.Lock()
+		delete(sd.leases, id)
+		sd.mu.Unlock()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case resp, ok := <-ch:
+			if !ok || resp == nil {
+				log.WarnF("etcd keepalive closed. leaseid=%d", id)
 				return
 			}
-			// 记录日志或处理响应
 		}
-	}()
-
-	log.InfoF("etcd register ok. key=%v clusterid=%d leaseid=%d", key, rsp.Header.ClusterId, rsp.Header.ClusterId)
-	return nil
+	}
 }
 
-func (sd *ServiceDiscovery) DiscoverService(key string) error {
-	watchChan := sd.Cli.Watch(context.TODO(), key, clientv3.WithPrefix())
-	go func() {
-		for {
-			select {
-			case wr := <-watchChan:
-				for _, event := range wr.Events {
-					switch event.Type {
-					case clientv3.EventTypePut:
-						fmt.Printf("etcd watch event put key=%v value=%v \n", string(event.Kv.Key), string(event.Kv.Value))
-					case clientv3.EventTypeDelete:
-						fmt.Printf("etcd watch event del key=%v \n", string(event.Kv.Key))
-					}
-				}
-			}
-		}
-	}()
-	return nil
+func (sd *ServiceDiscovery) revokeLease(id clientv3.LeaseID) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
+	defer cancel()
+	if _, err := sd.Cli.Revoke(ctx, id); err != nil {
+		log.WarnF("etcd revoke lease failed. leaseid=%d err=%v", id, err)
+	}
 }
 
-// func (sd *ServiceDiscovery) WatchServices(key string, value utils.ServerInfo) {
-func (sd *ServiceDiscovery) WatchServices(key string) {
-	watchChan := sd.Cli.Watch(context.TODO(), key, clientv3.WithPrefix())
-	go func() {
-		for {
-			select {
-			case wr := <-watchChan:
-				for _, event := range wr.Events {
-					switch event.Type {
-					case clientv3.EventTypePut:
-						fmt.Printf("etcd watch event put key=%v value=%v \n", string(event.Kv.Key), string(event.Kv.Value))
-					case clientv3.EventTypeDelete:
-						// 网络恢复后得到自己被删除的通知 重新设置key租约
-						//value.RegTime = utils.GetTimeSeconds()
-						//err := sd.RegisterService(key, value.String())
-						//if err != nil {
-						//	fmt.Printf("etcd watch event del key=%v err=%v \n", string(event.Kv.Key), err)
-						//}
-						log.InfoF("reset keep alive")
-					}
+func (sd *ServiceDiscovery) validate(ctx context.Context, key string) error {
+	if sd == nil || sd.Cli == nil || sd.KV == nil {
+		return ErrClientUnavailable
+	}
+	if ctx == nil {
+		return fmt.Errorf("etcd: context must not be nil")
+	}
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("etcd: key must not be empty")
+	}
+	select {
+	case <-sd.ctx.Done():
+		return ErrClosed
+	default:
+		return nil
+	}
+}
+
+// Watch streams put and delete events until ctx is canceled or etcd returns an error.
+func (sd *ServiceDiscovery) Watch(ctx context.Context, key string, callback func(string, []byte)) error {
+	if err := sd.validate(ctx, key); err != nil {
+		return err
+	}
+	if callback == nil {
+		return fmt.Errorf("etcd: watch callback must not be nil")
+	}
+	watchCh := sd.Cli.Watch(ctx, key, clientv3.WithPrefix())
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case response, ok := <-watchCh:
+			if !ok {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
+				return nil
+			}
+			if err := response.Err(); err != nil {
+				return fmt.Errorf("etcd: watch %q: %w", key, err)
+			}
+			for _, event := range response.Events {
+				if event.Kv == nil {
+					continue
+				}
+				callback(string(event.Kv.Key), event.Kv.Value)
 			}
 		}
-	}()
+	}
 }
 
 func (sd *ServiceDiscovery) DelServices(ctx context.Context, key string) error {
-	resp, err := sd.Cli.Delete(ctx, key)
-	if resp.Deleted == 0 {
-		return fmt.Errorf("etcd del service key=%v deleted=0", key)
+	if err := sd.validate(ctx, key); err != nil {
+		return err
 	}
-	return err
+	resp, err := sd.Cli.Delete(ctx, key)
+	if err != nil {
+		return fmt.Errorf("etcd: delete key %q: %w", key, err)
+	}
+	if resp == nil || resp.Deleted == 0 {
+		return fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+	}
+	sd.cancelKeyLeases(key)
+	return nil
+}
+
+func (sd *ServiceDiscovery) cancelKeyLeases(key string) {
+	sd.mu.Lock()
+	var ids []clientv3.LeaseID
+	for id, lease := range sd.leases {
+		if lease.key == key {
+			lease.cancel()
+			delete(sd.leases, id)
+			ids = append(ids, id)
+		}
+	}
+	sd.mu.Unlock()
+	for _, id := range ids {
+		sd.revokeLease(id)
+	}
 }

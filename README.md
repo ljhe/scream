@@ -254,6 +254,8 @@ log.InfoF("node %s listen %s", nodeID, addr)
 | `timer_test.go` | Actor 定时器 |
 | `reenter_test.go` | 重入异步调用 |
 
+etcd 服务发现模块使用独立的 `ServiceDiscovery` 实例管理客户端和租约。设计、API 和无 Docker 测试说明见 [3rd/etcd/README.md](3rd/etcd/README.md)。运行 `go test ./3rd/etcd` 会启动进程内的 embedded etcd，不需要外部服务。
+
 ---
 
 ## 注意事项
