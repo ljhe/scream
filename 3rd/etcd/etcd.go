@@ -34,6 +34,8 @@ type ServiceDiscovery struct {
 	cancel    context.CancelFunc
 	mu        sync.Mutex
 	leases    map[clientv3.LeaseID]leaseInfo
+	services  map[string]string
+	watches   map[string]context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -57,11 +59,13 @@ func NewServiceDiscovery(addr string) (*ServiceDiscovery, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	sd := &ServiceDiscovery{
-		Cli:    cli,
-		KV:     clientv3.NewKV(cli),
-		ctx:    ctx,
-		cancel: cancel,
-		leases: make(map[clientv3.LeaseID]leaseInfo),
+		Cli:      cli,
+		KV:       clientv3.NewKV(cli),
+		ctx:      ctx,
+		cancel:   cancel,
+		leases:   make(map[clientv3.LeaseID]leaseInfo),
+		services: make(map[string]string),
+		watches:  make(map[string]context.CancelFunc),
 	}
 	return sd, nil
 }
@@ -74,15 +78,23 @@ func (sd *ServiceDiscovery) Close() error {
 	sd.closeOnce.Do(func() {
 		sd.mu.Lock()
 		leases := make([]clientv3.LeaseID, 0, len(sd.leases))
+		cancels := make([]context.CancelFunc, 0, len(sd.leases)+len(sd.watches)+1)
 		for id, lease := range sd.leases {
-			lease.cancel()
+			cancels = append(cancels, lease.cancel)
 			leases = append(leases, id)
 			delete(sd.leases, id)
 		}
+		for prefix, cancel := range sd.watches {
+			cancels = append(cancels, cancel)
+			delete(sd.watches, prefix)
+		}
 		if sd.cancel != nil {
-			sd.cancel()
+			cancels = append(cancels, sd.cancel)
 		}
 		sd.mu.Unlock()
+		for _, cancel := range cancels {
+			cancel()
+		}
 
 		if sd.Cli != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
@@ -154,18 +166,20 @@ func (sd *ServiceDiscovery) registerServiceContext(ctx context.Context, key, val
 		return ErrClosed
 	default:
 		sd.leases[lease.ID] = leaseInfo{key: key, cancel: keepAliveCancel}
+		sd.services[key] = val
 	}
 	sd.mu.Unlock()
 
-	go sd.monitorKeepAlive(lease.ID, keepAliveCtx, ch)
+	go sd.monitorKeepAlive(lease.ID, key, keepAliveCtx, ch)
 	log.InfoF("etcd register ok. key=%s leaseid=%d", key, lease.ID)
 	return nil
 }
 
-func (sd *ServiceDiscovery) monitorKeepAlive(id clientv3.LeaseID, ctx context.Context, ch <-chan *clientv3.LeaseKeepAliveResponse) {
+func (sd *ServiceDiscovery) monitorKeepAlive(id clientv3.LeaseID, key string, ctx context.Context, ch <-chan *clientv3.LeaseKeepAliveResponse) {
 	defer func() {
 		sd.mu.Lock()
 		delete(sd.leases, id)
+		delete(sd.services, key)
 		sd.mu.Unlock()
 	}()
 	for {
@@ -251,6 +265,9 @@ func (sd *ServiceDiscovery) DelServices(ctx context.Context, key string) error {
 	if resp == nil || resp.Deleted == 0 {
 		return fmt.Errorf("%w: %s", ErrKeyNotFound, key)
 	}
+	sd.mu.Lock()
+	delete(sd.services, key)
+	sd.mu.Unlock()
 	sd.cancelKeyLeases(key)
 	return nil
 }

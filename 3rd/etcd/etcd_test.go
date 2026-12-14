@@ -138,6 +138,66 @@ func TestServiceDiscoveryValidationAndIndependentClients(t *testing.T) {
 	}
 }
 
+func TestDiscoverKeepsServicesInMemory(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	provider, err := NewServiceDiscovery(endpoint)
+	if err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+	consumer, err := NewServiceDiscovery(endpoint)
+	if err != nil {
+		_ = provider.Close()
+		t.Fatalf("create consumer: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = provider.Close()
+		_ = consumer.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	prefix := "services/game/"
+	key := prefix + "node-1"
+	if err := provider.RegisterServiceContext(ctx, key, "127.0.0.1:9000"); err != nil {
+		t.Fatalf("register service: %v", err)
+	}
+	if got, ok := provider.Service(key); !ok || got != "127.0.0.1:9000" {
+		t.Fatalf("provider memory = %q, %v", got, ok)
+	}
+
+	host := &discoveringHost{ServiceDiscovery: consumer}
+	if err := host.Discover(ctx, prefix); err != nil {
+		t.Fatalf("discover services: %v", err)
+	}
+	if got, ok := host.Service(key); !ok || got != "127.0.0.1:9000" {
+		t.Fatalf("embedded discovery memory = %q, %v", got, ok)
+	}
+	if len(host.ServicesByPrefix(prefix)) != 1 {
+		t.Fatalf("prefix snapshot = %v", host.ServicesByPrefix(prefix))
+	}
+
+	if err := provider.DelServices(ctx, key); err != nil {
+		t.Fatalf("delete service: %v", err)
+	}
+	waitUntilAbsent(t, consumer, key)
+}
+
+type discoveringHost struct {
+	*ServiceDiscovery
+}
+
+func waitUntilAbsent(t *testing.T, sd *ServiceDiscovery, key string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := sd.Service(key); !ok {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("service %q remained in memory", key)
+}
+
 func TestWatchReturnsOnCancellation(t *testing.T) {
 	sd := &ServiceDiscovery{}
 	if err := sd.Watch(context.Background(), "prefix", func(string, []byte) {}); !errors.Is(err, ErrClientUnavailable) {

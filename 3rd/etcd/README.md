@@ -34,6 +34,30 @@ err = sd.DelServices(ctx, "services/game/node-1")
 
 `RegisterService` 是便捷方法，内部使用 5 秒操作超时。需要控制操作期限时使用 `RegisterServiceContext`。`DelServices` 和 `Watch` 使用调用方传入的 context。
 
+## 内存中的服务表
+
+`Discover` 先读取前缀下已有的 key，再持续把后续的写入和删除同步到进程内存。之后用 `Service`、`Services`、`ServicesByPrefix` 读取，不再每次访问 etcd。
+
+把 `*etcd.ServiceDiscovery` 嵌进自己的结构体后，外层结构体直接拥有注册、注销、发现和查询方法：
+
+```go
+type Node struct {
+    *etcd.ServiceDiscovery
+}
+
+node, err := etcd.NewServiceDiscovery("127.0.0.1:2379")
+if err != nil {
+    return err
+}
+defer node.Close()
+
+host := &Node{ServiceDiscovery: node}
+err = host.Discover(ctx, "services/game/")
+value, ok := host.Service("services/game/node-1")
+```
+
+本进程通过 `RegisterServiceContext` 注册的 key 会立刻进入内存。`DelServices` 和租约结束后会从内存删除。`Close` 停止监听和续期。
+
 ## 监听变化
 
 `Watch` 会持续阻塞，直到 context 取消或 etcd 返回错误。回调收到完整 key 和 value；删除事件的 value 为空。用 context 控制监听生命周期：
