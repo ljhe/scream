@@ -23,7 +23,9 @@ func (t *TimerInfo) Stop() bool {
 		return false
 	}
 	t.active.Store(false)
-	t.ticker.Stop()
+	if t.ticker != nil {
+		t.ticker.Stop()
+	}
 
 	return true
 }

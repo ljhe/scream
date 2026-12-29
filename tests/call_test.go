@@ -3,18 +3,16 @@ package tests
 import (
 	"context"
 	"math/rand/v2"
-	"sync"
 	"testing"
 
 	"github.com/ljhe/scream/core"
-	"github.com/ljhe/scream/core/node"
 	"github.com/ljhe/scream/router/msg"
 	"github.com/ljhe/scream/tests/mock"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestCall(t *testing.T) {
-	nod := node.BuildProcessWithOption(
+	nod := newTestNode(t,
 		core.NodeWithID("test-call-1"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -30,11 +28,6 @@ func TestCall(t *testing.T) {
 	assert.Equal(t, err, nil)
 
 	nod.Init()
-	defer func() {
-		wg := sync.WaitGroup{}
-		nod.System().Exit(&wg)
-		wg.Wait()
-	}()
 
 	t.Run("normal", func(t *testing.T) {
 		m := msg.NewBuilder(context.TODO()).Build()
@@ -47,7 +40,7 @@ func TestCall(t *testing.T) {
 }
 
 func TestCallBlock(t *testing.T) {
-	nod := node.BuildProcessWithOption(
+	nod := newTestNode(t,
 		core.NodeWithID("test-call-block"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -63,11 +56,6 @@ func TestCallBlock(t *testing.T) {
 	assert.Equal(t, err, nil)
 
 	nod.Init()
-	defer func() {
-		wg := sync.WaitGroup{}
-		nod.System().Exit(&wg)
-		wg.Wait()
-	}()
 
 	// a (+1 -> b (+1 -> c (+1
 	t.Run("normal", func(t *testing.T) {
@@ -84,7 +72,7 @@ func TestCallBlock(t *testing.T) {
 }
 
 func TestTCCSucc(t *testing.T) {
-	nod := node.BuildProcessWithOption(
+	nod := newTestNode(t,
 		core.NodeWithID("test-tcc-1"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -100,11 +88,6 @@ func TestTCCSucc(t *testing.T) {
 	assert.Equal(t, err, nil)
 
 	nod.Init()
-	defer func() {
-		wg := sync.WaitGroup{}
-		nod.System().Exit(&wg)
-		wg.Wait()
-	}()
 
 	err = nod.System().Call("mocka", "mocka", "tcc_succ", msg.NewBuilder(context.TODO()).Build())
 	assert.Nil(t, err)

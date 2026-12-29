@@ -34,29 +34,19 @@ err = sd.DelServices(ctx, "services/game/node-1")
 
 `RegisterService` 是便捷方法，内部使用 5 秒操作超时。需要控制操作期限时使用 `RegisterServiceContext`。`DelServices` 和 `Watch` 使用调用方传入的 context。
 
-## 内存中的服务表
+## 查询注册信息
 
-`Discover` 先读取前缀下已有的 key，再持续把后续的写入和删除同步到进程内存。之后用 `Service`、`Services`、`ServicesByPrefix` 读取，不再每次访问 etcd。
-
-把 `*etcd.ServiceDiscovery` 嵌进自己的结构体后，外层结构体直接拥有注册、注销、发现和查询方法：
+使用 `sd.KV.Get` 直接读取 etcd。传入完整的 key 可以查询单条记录，传入前缀并添加 `clientv3.WithPrefix()` 可以列出该前缀下的全部记录。
 
 ```go
-type Node struct {
-    *etcd.ServiceDiscovery
-}
-
-node, err := etcd.NewServiceDiscovery("127.0.0.1:2379")
+resp, err := sd.KV.Get(ctx, "services/game/", clientv3.WithPrefix())
 if err != nil {
     return err
 }
-defer node.Close()
-
-host := &Node{ServiceDiscovery: node}
-err = host.Discover(ctx, "services/game/")
-value, ok := host.Service("services/game/node-1")
+for _, kv := range resp.Kvs {
+    fmt.Printf("%s %s\n", kv.Key, kv.Value)
+}
 ```
-
-本进程通过 `RegisterServiceContext` 注册的 key 会立刻进入内存。`DelServices` 和租约结束后会从内存删除。`Close` 停止监听和续期。
 
 ## 监听变化
 
@@ -70,6 +60,17 @@ err = sd.Watch(watchCtx, "services/game/", func(key string, value []byte) {
     fmt.Printf("service changed: %s %s\n", key, value)
 })
 ```
+
+## 框架中的使用方式
+
+业务代码通过 `node.NewProcess` 和 `core.NodeWithEtcdEndpoints` 设置地址。框架给每个节点创建独立客户端，退出时统一关闭。详情见 [地址簿与多节点测试](../../core/addressbook/README.md)。
+
+- `NewServiceDiscoveryWithEndpoints(addrs ...string)` 支持同一 etcd 集群的多个客户端地址。`NewServiceDiscovery(addr)` 保留单地址用法。
+- `RegisterWithLease(ctx, key, value)` 返回由当前实例续期的租约 ID。地址簿用 `clientv3.WithLease(id)` 把节点和 Actor 的关联键挂在同一租约下，避免为每个 Actor 单独续期。
+- `CloseContext(ctx)` 用传入的截止时间限制撤租，最长等待 5 秒。无论撤租是否成功，客户端都会关闭。已失效的租约按已清理处理。
+- 仅注册节点键时使用上述租约接口。Actor 索引和权重通过 `KV.Txn` 更新。查询直接使用 `KV.Get` 或只读事务，确保已成功提交的变更可立即查询。
+
+请通过节点的 `System().Unregister` 注销 Actor。直接调用 `DelServices` 删除节点注册键会撤销该键关联的整个租约，影响同一租约上的所有记录。
 
 ## 测试
 

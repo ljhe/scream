@@ -4,17 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
-	"os"
 	"testing"
 	"time"
 
+	"github.com/ljhe/scream/internal/etcdtest"
 	"go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/server/v3/embed"
 )
 
 func TestServiceDiscoveryRegisterWatchAndDelete(t *testing.T) {
-	endpoint := startEmbeddedEtcd(t)
+	endpoint := etcdtest.Start(t)
 	sd, err := NewServiceDiscovery(endpoint)
 	if err != nil {
 		t.Fatalf("create service discovery: %v", err)
@@ -40,7 +38,7 @@ func TestServiceDiscoveryRegisterWatchAndDelete(t *testing.T) {
 	// Allow the watch request to reach the embedded server before writing the key.
 	time.Sleep(200 * time.Millisecond)
 
-	if err := sd.registerServiceContext(ctx, key, string(value), 1); err != nil {
+	if _, err := sd.registerWithLease(ctx, key, string(value), 1); err != nil {
 		t.Fatalf("register service: %v", err)
 	}
 	assertWatchEvent(t, events, key, string(value))
@@ -99,7 +97,7 @@ func TestServiceDiscoveryValidationAndIndependentClients(t *testing.T) {
 		t.Fatalf("register without a client error = %v, want ErrClientUnavailable", err)
 	}
 
-	endpoint := startEmbeddedEtcd(t)
+	endpoint := etcdtest.Start(t)
 	first, err := NewServiceDiscovery(endpoint)
 	if err != nil {
 		t.Fatalf("create first service discovery client: %v", err)
@@ -138,66 +136,6 @@ func TestServiceDiscoveryValidationAndIndependentClients(t *testing.T) {
 	}
 }
 
-func TestDiscoverKeepsServicesInMemory(t *testing.T) {
-	endpoint := startEmbeddedEtcd(t)
-	provider, err := NewServiceDiscovery(endpoint)
-	if err != nil {
-		t.Fatalf("create provider: %v", err)
-	}
-	consumer, err := NewServiceDiscovery(endpoint)
-	if err != nil {
-		_ = provider.Close()
-		t.Fatalf("create consumer: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = provider.Close()
-		_ = consumer.Close()
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	prefix := "services/game/"
-	key := prefix + "node-1"
-	if err := provider.RegisterServiceContext(ctx, key, "127.0.0.1:9000"); err != nil {
-		t.Fatalf("register service: %v", err)
-	}
-	if got, ok := provider.Service(key); !ok || got != "127.0.0.1:9000" {
-		t.Fatalf("provider memory = %q, %v", got, ok)
-	}
-
-	host := &discoveringHost{ServiceDiscovery: consumer}
-	if err := host.Discover(ctx, prefix); err != nil {
-		t.Fatalf("discover services: %v", err)
-	}
-	if got, ok := host.Service(key); !ok || got != "127.0.0.1:9000" {
-		t.Fatalf("embedded discovery memory = %q, %v", got, ok)
-	}
-	if len(host.ServicesByPrefix(prefix)) != 1 {
-		t.Fatalf("prefix snapshot = %v", host.ServicesByPrefix(prefix))
-	}
-
-	if err := provider.DelServices(ctx, key); err != nil {
-		t.Fatalf("delete service: %v", err)
-	}
-	waitUntilAbsent(t, consumer, key)
-}
-
-type discoveringHost struct {
-	*ServiceDiscovery
-}
-
-func waitUntilAbsent(t *testing.T, sd *ServiceDiscovery, key string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, ok := sd.Service(key); !ok {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("service %q remained in memory", key)
-}
-
 func TestWatchReturnsOnCancellation(t *testing.T) {
 	sd := &ServiceDiscovery{}
 	if err := sd.Watch(context.Background(), "prefix", func(string, []byte) {}); !errors.Is(err, ErrClientUnavailable) {
@@ -220,45 +158,4 @@ func assertWatchEvent(t *testing.T, events <-chan watchedEvent, key, value strin
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for watch event for %q", key)
 	}
-}
-
-func startEmbeddedEtcd(t *testing.T) string {
-	t.Helper()
-	clientURL := mustURL(t, "http://127.0.0.1:0")
-	peerURL := mustURL(t, "http://127.0.0.1:0")
-	cfg := embed.NewConfig()
-	cfg.Dir = t.TempDir()
-	cfg.LogLevel = "error"
-	cfg.LogOutputs = []string{os.DevNull}
-	cfg.ListenClientUrls = []url.URL{clientURL}
-	cfg.AdvertiseClientUrls = []url.URL{clientURL}
-	cfg.ListenPeerUrls = []url.URL{peerURL}
-	cfg.AdvertisePeerUrls = []url.URL{peerURL}
-	cfg.InitialCluster = fmt.Sprintf("%s=%s", cfg.Name, peerURL.String())
-
-	server, err := embed.StartEtcd(cfg)
-	if err != nil {
-		t.Fatalf("start embedded etcd: %v", err)
-	}
-	t.Cleanup(server.Close)
-	select {
-	case <-server.Server.ReadyNotify():
-	case <-server.Server.StopNotify():
-		t.Fatal("embedded etcd stopped before becoming ready")
-	case <-time.After(15 * time.Second):
-		t.Fatal("timed out waiting for embedded etcd")
-	}
-	if len(server.Clients) == 0 {
-		t.Fatal("embedded etcd has no client listener")
-	}
-	return server.Clients[0].Addr().String()
-}
-
-func mustURL(t *testing.T, raw string) url.URL {
-	t.Helper()
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("parse URL %q: %v", raw, err)
-	}
-	return *u
 }

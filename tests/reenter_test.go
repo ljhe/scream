@@ -2,12 +2,11 @@ package tests
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ljhe/scream/core"
-	"github.com/ljhe/scream/core/node"
 	"github.com/ljhe/scream/router/msg"
 	"github.com/ljhe/scream/tests/mock"
 	"github.com/stretchr/testify/assert"
@@ -15,7 +14,7 @@ import (
 
 func TestReenter(t *testing.T) {
 
-	nod := node.BuildProcessWithOption(
+	nod := newTestNode(t,
 		core.NodeWithID("test-reenter-1"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -29,21 +28,15 @@ func TestReenter(t *testing.T) {
 	assert.Equal(t, err, nil)
 
 	nod.Init()
-	defer func() {
-		wg := sync.WaitGroup{}
-		nod.System().Exit(&wg)
-		wg.Wait()
-	}()
-
-	time.Sleep(time.Second)
 
 	t.Run("Normal Case", func(t *testing.T) {
-		mock.RecenterCalcValue = 0
+		atomic.StoreInt32(&mock.RecenterCalcValue, 0)
 		err := nod.System().Call("mocka", "mocka", "reenter",
 			msg.NewBuilder(context.TODO()).Build())
 		assert.Nil(t, err)
-		time.Sleep(time.Second)
-		assert.Equal(t, int32(8), mock.RecenterCalcValue) // (2 + 2) * 2
+		assert.Eventually(t, func() bool {
+			return atomic.LoadInt32(&mock.RecenterCalcValue) == 8
+		}, 3*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("Timeout Case", func(t *testing.T) {
@@ -59,13 +52,13 @@ func TestReenter(t *testing.T) {
 	})
 
 	t.Run("Timeout chain", func(t *testing.T) {
-		mock.RecenterCalcValue = 0
+		atomic.StoreInt32(&mock.RecenterCalcValue, 0)
 
 		err := nod.System().Call("mocka", "mocka", "chain", msg.NewBuilder(context.TODO()).Build())
-		assert.Nil(t, err)
-
-		assert.Nil(t, err)
-		time.Sleep(time.Second)
-		assert.Equal(t, int32(18), mock.RecenterCalcValue) // ((2 + 2) * 2) + 10
+		assert.NoError(t, err)
+		// mockb can still be finishing the preceding timeout request
+		assert.Eventually(t, func() bool {
+			return atomic.LoadInt32(&mock.RecenterCalcValue) == 18
+		}, 3*time.Second, 10*time.Millisecond)
 	})
 }

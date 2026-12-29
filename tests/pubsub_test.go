@@ -2,19 +2,17 @@ package tests
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ljhe/scream/core"
-	"github.com/ljhe/scream/core/node"
 	"github.com/ljhe/scream/tests/mock"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestPubsub(t *testing.T) {
-	nod := node.BuildProcessWithOption(
+	nod := newTestNode(t,
 		core.NodeWithID("test-pubsub-1"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -26,11 +24,6 @@ func TestPubsub(t *testing.T) {
 	assert.Equal(t, err, nil)
 
 	nod.Init()
-	defer func() {
-		wg := sync.WaitGroup{}
-		nod.System().Exit(&wg)
-		wg.Wait()
-	}()
 
 	t.Run("normal", func(t *testing.T) {
 		time.Sleep(time.Second * 1)
@@ -46,7 +39,7 @@ func TestPubsub(t *testing.T) {
 func BenchmarkPubsub(b *testing.B) {
 	atomic.StoreInt64(&mock.ReceivedMessageCount, 0)
 
-	nod := node.BuildProcessWithOption(
+	nod := newTestNode(b,
 		core.NodeWithID("benchmark-pubsub-1"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -55,11 +48,6 @@ func BenchmarkPubsub(b *testing.B) {
 	nod.System().Loader("mocka").WithID("mocka").Register(context.TODO())
 
 	nod.Init()
-	defer func() {
-		wg := sync.WaitGroup{}
-		nod.System().Exit(&wg)
-		wg.Wait()
-	}()
 
 	time.Sleep(time.Second)
 	b.ResetTimer()

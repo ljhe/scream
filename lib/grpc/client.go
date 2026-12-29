@@ -30,9 +30,11 @@ var (
 
 // Client 调用器
 type Client struct {
-	parm    ClientParm
-	connmap sync.Map
-	workers chan struct{} // 用于限制并发的 channel
+	parm      ClientParm
+	connmap   sync.Map
+	connectMu sync.Mutex
+	closed    bool
+	workers   chan struct{} // 用于限制并发的 channel
 }
 
 func BuildClientWithOption(opts ...ClientOption) *Client {
@@ -73,40 +75,48 @@ func (c *Client) newconn(addr string) (*grpc.ClientConn, error) {
 	return conn, nil
 }
 
-func (c *Client) closeconn(conn *grpc.ClientConn) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	doneCh := make(chan error)
-	go func() {
-		var result error
-		if err := conn.Close(); err != nil {
-			result = fmt.Errorf("grpc client %w %v", err, "failed to close gRPC client")
-		}
-		doneCh <- result
-	}()
-
-	select {
-	case <-ctx.Done():
-		return errors.New("failed to close gRPC client because of timeout")
-	case err := <-doneCh:
-		fmt.Printf("grpc client close connect addr : %v err : %v", conn.Target(), err)
-		return err
-	}
+// Close releases all connections opened for discovered addresses
+func (c *Client) Close() error {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	c.closed = true
+	var err error
+	c.connmap.Range(func(key, value any) bool {
+		c.connmap.Delete(key)
+		err = errors.Join(err, value.(*grpc.ClientConn).Close())
+		return true
+	})
+	return err
 }
 
 func (c *Client) Init() error {
-
 	for _, addr := range c.parm.AddressLst {
-		conn, err := c.newconn(addr)
-		if err != nil {
-			fmt.Printf("grpc client new grpc conn err %s", err.Error())
-		} else {
-			c.connmap.Store(addr, conn)
+		if _, err := c.connect(addr); err != nil {
+			return err
 		}
 	}
-
 	return nil
+}
+
+// connect avoids opening duplicate connections on concurrent first calls
+func (c *Client) connect(addr string) (*grpc.ClientConn, error) {
+	if conn, err := c.getConn(addr); err == nil {
+		return conn, nil
+	}
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	if c.closed {
+		return nil, errors.New("grpc: client is closed")
+	}
+	if conn, err := c.getConn(addr); err == nil {
+		return conn, nil
+	}
+	conn, err := c.newconn(addr)
+	if err != nil {
+		return nil, err
+	}
+	c.connmap.Store(addr, conn)
+	return conn, nil
 }
 
 func (c *Client) getConn(address string) (*grpc.ClientConn, error) {
@@ -132,16 +142,9 @@ func (c *Client) CallWait(ctx context.Context, addr, method string, args, reply 
 
 	var grpcopts []grpc.CallOption
 
-	conn, err := c.getConn(addr)
+	conn, err := c.connect(addr)
 	if err != nil {
-		// try create
-		conn, err = c.newconn(addr)
-		if err != nil {
-			fmt.Printf("grpc client client get conn warning %s", err.Error())
-			return err
-		}
-
-		c.connmap.Store(addr, conn)
+		return err
 	}
 
 	if len(opts) != 0 {

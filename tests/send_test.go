@@ -2,18 +2,16 @@ package tests
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/ljhe/scream/core"
-	"github.com/ljhe/scream/core/node"
 	"github.com/ljhe/scream/router/msg"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestSend(t *testing.T) {
-	nod := node.BuildProcessWithOption(
+	nod := newTestNode(t,
 		core.NodeWithID("test-send-1"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -24,11 +22,6 @@ func TestSend(t *testing.T) {
 	assert.Equal(t, err, nil)
 
 	_ = nod.Init()
-	defer func() {
-		wg := sync.WaitGroup{}
-		nod.System().Exit(&wg)
-		wg.Wait()
-	}()
 
 	t.Run("normal", func(t *testing.T) {
 		m := msg.NewBuilder(context.TODO()).Build()

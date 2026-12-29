@@ -16,9 +16,3 @@ const (
 	// If there are no actors of this type on the current node, it randomly selects from other nodes
 	SymbolLocalFirst = "~"
 )
-
-const (
-	RedisAddressbookIDField    = "addressbook.id"
-	RedisAddressbookTyField    = "addressbook.ty"
-	RedisAddressbookNodesField = "addressbook.nodes"
-)

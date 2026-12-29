@@ -16,7 +16,7 @@ Scream 是一个基于 **Actor 模型** 的分布式运行时框架（仍在积�
 |------|------|------|
 | **Node** | `core/node.go` | 对外抽象：`INode`、`NodeParm`、`NodeWith*` |
 | **process** | `core/node/process_impl.go` | `INode` 的内部实现 |
-| **Node（地址簿）** | `core/addressbook` | 集群中的节点、负载权重（Redis） |
+| **Node（地址簿）** | `core/addressbook` | etcd 节点注册、Actor 寻址与负载选址 |
 
 ```
 ┌─────────────────────────────────────┐
@@ -24,9 +24,10 @@ Scream 是一个基于 **Actor 模型** 的分布式运行时框架（仍在积�
 │  ├── NodeParm                       │
 │  │   ID / IP / Port / Weight        │
 │  │   Loader / Factory               │
+│  │   EtcdEndpoints / ClusterID       │
 │  └── sys (ISystem)                  │
 │      ├── Actor                      │
-│      ├── AddressBook (Redis)        │
+│      ├── AddressBook (etcd)         │
 │      ├── gRPC Client / Acceptor     │
 │      └── Pub/Sub                    │
 └─────────────────────────────────────┘
@@ -40,18 +41,25 @@ Scream 是一个基于 **Actor 模型** 的分布式运行时框架（仍在积�
 典型用法：
 
 ```go
-nod := node.BuildProcessWithOption(
+nod, err := node.NewProcess(
     core.NodeWithID("node-1"),
+    core.NodeWithClusterID("game"),
+    core.NodeWithEtcdEndpoints("127.0.0.1:2379"),
+    core.NodeWithServiceInfo("127.0.0.1", 8080),
     core.NodeWithLoader(loader),
     core.NodeWithFactory(factory),
-    core.NodeWithPort(8080),
 )
-
-nod.Init()                                      // 节点级初始化
-nod.System().Loader("myActor").Register(ctx)    // 通过 sys 注册 Actor
-nod.System().Call("id", "type", "event", msg)   // 同步调用
-nod.System().Send("id", "type", "event", msg)   // 异步投递
-nod.WaitClose()                                 // 优雅退出
+if err != nil {
+    return err
+}
+if err := nod.Init(); err != nil {
+    var wg sync.WaitGroup
+    nod.System().Exit(&wg)
+    wg.Wait()
+    return err
+}
+nod.WaitClose()
+return nil
 ```
 
 **关系总结**：`INode` 是对外接口，`process` 是其具体实现，`sys` 是 process 内部的运行时引擎；业务代码通过 `nod.System()` 访问运行时能力。
@@ -97,20 +105,22 @@ func (a *myActor) Init(ctx context.Context) {
 
 | 符号 | 含义 |
 |------|------|
-| `?` (`SymbolWildcard`) | 路由到该类型的任意 Actor（优先低权重节点） |
-| `~` (`SymbolLocalFirst`) | 优先本节点，否则随机选其他节点 |
-| `#` (`SymbolGroup`) | 路由到一组 Actor（仅 Send） |
-| `*` (`SymbolAll`) | 广播到该类型所有 Actor（仅 Send） |
+| `?` (`SymbolWildcard`) | 在地址簿中优先选本节点的同类 Actor，否则从低权重节点中选择 |
+| `~` (`SymbolLocalFirst`) | 先查本地运行中的 Actor，未命中再查 etcd |
+| `#` (`SymbolGroup`) | 分组符号预留，尚未实现组投递 |
+| `*` (`SymbolAll`) | 广播符号预留，尚未实现广播 |
 
 ---
 
 ### AddressBook（地址簿）
 
-分布式场景下，Actor 的注册信息存储在 **Redis** 中，由 `core/addressbook` 管理：
+[服务发现与测试指南](core/addressbook/README.md) 介绍了多节点配置、键结构、异常下线和迁移步骤。
 
-- 记录 Actor ID → 节点地址（IP、Port）的映射
-- 维护每个节点的 **total_weight**（已注册 Actor 权重之和）
-- 支持 **动态选址**：`GetLowWeightNodeForActor` 选择负载最低的节点
+- 每个节点使用独立的 etcd 客户端。默认连接 `127.0.0.1:2379`，逻辑集群名为 `default`。需要互相发现的节点应连接同一个 etcd 集群并使用相同的 `ClusterID`。
+- 节点创建时注册并自动续租。Actor 的 ID 索引、类型索引和节点负载在同一事务中更新。退出时撤销本节点租约，进程异常退出后由 etcd 回收。
+- 精确 ID 命中本地 Actor 时直接投递。跨节点调用通过 etcd 查地址，再经 gRPC 投递。跨机器部署请将示例中的两个回环地址分别换成可达的 etcd 地址和本机对外服务 IP。
+- 总权重为节点初始权重加已注册 Actor 权重之和。动态选址优先选择总权重低的节点，同权重时优先选择该类型实例较少的节点。
+- 服务发现不读写 Redis。使用 `Pub`、`Sub` 等 Redis Streams 功能时仍需配置 Redis。
 
 动态 Actor 创建流程：
 
@@ -131,7 +141,7 @@ scream/
 │   │   ├── system_impl.go  # NormalSystem，实现 ISystem
 │   │   └── system_acceptor.go
 │   ├── actor/              # Actor 运行时、消息链、定时器
-│   └── addressbook/        # Redis 地址簿
+│   └── addressbook/        # etcd 地址簿与选址
 ├── router/                 # 消息路由、gRPC proto
 ├── lib/                    # 基础设施
 │   ├── grpc/               # gRPC 客户端/服务端
@@ -141,7 +151,7 @@ scream/
 ├── 3rd/                    # 第三方封装
 │   ├── log/                # Zap 日志
 │   ├── redis/              # Redis 客户端
-│   └── etcd/               # Etcd 客户端
+│   └── etcd/               # etcd 客户端与租约管理
 ├── def/                    # 全局常量与定义
 ├── tests/                  # 集成测试
 │   └── mock/               # Mock Actor 与 Loader
@@ -155,44 +165,34 @@ scream/
 
 ### 环境要求
 
-- Go 1.24+
-- Redis（测试使用 [miniredis](https://github.com/alicebob/miniredis) 内存模拟，无需外部依赖）
+- Go 1.24.1 或更高版本
+- 运行节点需要可访问的 etcd v3。仅使用服务发现和 gRPC 时无需启动 Redis。
 
 ### 运行测试
 
 ```bash
-go test ./tests/... -v
+go test -count=1 -timeout 150s ./3rd/etcd ./core/... ./tests/...
 ```
 
-测试入口 `tests/main_test.go` 的 `TestMain` 会完成：
-
-1. 初始化日志
-2. 构建 Mock Actor Factory / Loader
-3. 启动 miniredis 并配置 Redis 客户端
+测试会在本机随机端口启动嵌入式 etcd，使用独立临时目录。集成测试的 `TestMain` 初始化日志、Mock Factory、Loader 和供发布订阅使用的 miniredis。无需安装 Docker、etcd 或 Redis。
 
 ### 编写一个简单测试
 
 ```go
+// 放在 tests 包中，newTestNode 会启动 etcd 并注册清理函数
 func TestExample(t *testing.T) {
-    nod := node.BuildProcessWithOption(
+    nod := newTestNode(t,
         core.NodeWithID("test-1"),
-        core.NodeWithLoader(loader),   // 来自 TestMain 的全局变量
+        core.NodeWithLoader(loader),
         core.NodeWithFactory(factory),
     )
+    require.NoError(t, nod.Init())
+    _, err := nod.System().Loader("mockc").WithID("worker").Register(t.Context())
+    require.NoError(t, err)
 
-    _, err := nod.System().Loader("mocka").WithID("mocka").Register(context.TODO())
-    assert.NoError(t, err)
-
-    nod.Init()
-    defer func() {
-        wg := sync.WaitGroup{}
-        nod.System().Exit(&wg)
-        wg.Wait()
-    }()
-
-    m := msg.NewBuilder(context.TODO()).Build()
-    err = nod.System().Call("mocka", "mocka", "ping", m)
-    assert.NoError(t, err)
+    m := msg.NewBuilder(t.Context()).Build()
+    require.NoError(t, nod.System().Call("worker", "mockc", "ping", m))
+    require.Equal(t, "pong", msg.GetResCustomField[string](m, "pong"))
 }
 ```
 
@@ -236,7 +236,7 @@ log.InfoF("node %s listen %s", nodeID, addr)
 ## 设计目标
 
 1. **Actor 模型**：业务逻辑封装为 Actor，消息驱动、串行处理
-2. **分布式路由**：通过 Redis 地址簿 + gRPC 实现跨节点 Call/Send
+2. **分布式路由**：通过 etcd 地址簿和 gRPC 实现跨节点 Call/Send
 3. **动态负载均衡**：按节点权重动态分配 Actor 实例
 4. **可观测性**：集成 Jaeger 链路追踪
 5. **同玩家串行、多玩家并行**：单个 Actor 消息队列保证串行；不同 Actor 并行
@@ -249,7 +249,8 @@ log.InfoF("node %s listen %s", nodeID, addr)
 |----------|----------|
 | `call_test.go` | 同步 Call、链式调用、TCC |
 | `send_test.go` | Send 异步语义（不阻塞调用方） |
-| `addressbook_test.go` | 多节点动态 Picker 与权重分布 |
+| `core/addressbook/addressbook_test.go` | 节点租约、索引一致性、注册上限、权重和集群隔离 |
+| `tests/addressbook_test.go` | 跨节点 Call/Send、动态 Picker、启动失败回滚和退出清理 |
 | `pubsub_test.go` | 发布订阅 |
 | `timer_test.go` | Actor 定时器 |
 | `reenter_test.go` | 重入异步调用 |
@@ -260,7 +261,8 @@ etcd 服务发现模块使用独立的 `ServiceDiscovery` 实例管理客户端�
 
 ## 注意事项
 
-- `BuildProcessWithOption` 内部使用全局变量 `pcs`，同一进程内仅维护一个 Node 实例；多节点测试需各自独立进程或使用不同 Port。
+- 优先使用 `node.NewProcess` 处理配置、etcd 注册和端口监听错误。`BuildProcessWithOption` 保留旧签名，启动失败会 panic。请在创建节点时传入配置。
+- 同一进程可持有多个独立节点。请使用创建时返回的实例，`node.Get()` 只指向最近成功创建的节点。对外服务的节点需使用可达且互不冲突的监听地址。
 - `Send` 只保证消息投递成功，不等待 handler 执行完成；测试清理（`Exit`）与业务处理是独立的两个阶段。
 - 框架仍在开发中，API 与行为可能变更。
 

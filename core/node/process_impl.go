@@ -5,11 +5,13 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/ljhe/scream/3rd/log"
 	"github.com/ljhe/scream/core"
+	"github.com/ljhe/scream/core/addressbook"
 )
 
 type process struct {
@@ -17,28 +19,42 @@ type process struct {
 	sys core.ISystem
 }
 
-var pcs *process
+var pcs atomic.Pointer[process]
 
+// BuildProcessWithOption retains the original panic-on-startup-error API
 func BuildProcessWithOption(opts ...core.NodeOption) core.INode {
-
-	p := core.NodeParm{
-		Ip: "127.0.0.1",
+	n, err := NewProcess(opts...)
+	if err != nil {
+		panic(err)
 	}
+	return n
+}
 
+// NewProcess opens an independent address book and reports startup failures
+func NewProcess(opts ...core.NodeOption) (core.INode, error) {
+	p := core.NodeParm{
+		Ip:            "127.0.0.1",
+		EtcdEndpoints: []string{addressbook.DefaultEndpoint},
+		ClusterID:     addressbook.DefaultClusterID,
+	}
 	for _, opt := range opts {
 		opt(&p)
 	}
-
-	pcs = &process{
-		sys: buildSystemWithOption(p.ID, p.Ip, p.Port, p.Loader, p.Factory, p.Tracer),
-		p:   p,
+	sys, err := buildSystemWithOption(p)
+	if err != nil {
+		return nil, err
 	}
-
-	return pcs
+	n := &process{sys: sys, p: p}
+	pcs.Store(n)
+	return n, nil
 }
 
+// Get returns the last process created successfully
 func Get() core.INode {
-	return pcs
+	if n := pcs.Load(); n != nil {
+		return n
+	}
+	return nil
 }
 
 func (pn *process) ID() string {

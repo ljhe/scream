@@ -6,17 +6,16 @@ import (
 	"runtime"
 	"strconv"
 
-	"github.com/ljhe/scream/3rd/log"
 	"github.com/ljhe/scream/core"
 	"github.com/ljhe/scream/lib/grpc"
 	"github.com/ljhe/scream/lib/span"
 	"github.com/ljhe/scream/lib/tracer"
-	"github.com/ljhe/scream/lib/warpwaitgroup"
 	"github.com/ljhe/scream/router"
 	"github.com/ljhe/scream/router/msg"
 	"github.com/opentracing/opentracing-go"
 
 	realgrpc "google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	grpc_recovery "github.com/grpc-ecosystem/go-grpc-middleware/recovery"
 )
@@ -90,25 +89,31 @@ func (acceptor *Acceptor) Exit() {
 	acceptor.server.Close()
 }
 
-// acceptor routing
+const sendMetadata = "scream-send"
+
+// Routing only accepts a concrete local target. A stale address must never cause another hop
 func (s *listen) Routing(ctx context.Context, req *router.RouteReq) (*router.RouteRes, error) {
-	res := &router.RouteRes{}
-
-	ctx = context.WithValue(ctx, msg.WaitGroupKey{}, &warpwaitgroup.WrapWaitGroup{})
-
-	routermsg := msg.NewBuilder(ctx).Build()
-	routermsg.Req = req.Msg
-	routermsg.Req.Header.PrevActorType = "GrpcAcceptor"
-
-	err := s.sys.Call(
-		req.Msg.Header.TargetActorID,
-		req.Msg.Header.TargetActorType,
-		req.Msg.Header.Event, routermsg)
-
-	if err != nil {
-		log.WarnF("listen routing %v err %v", req.Msg.Header.Event, err.Error())
+	if req == nil || req.Msg == nil || req.Msg.Header == nil {
+		return nil, fmt.Errorf("system: missing routing header")
 	}
-
-	res.Msg = routermsg.Res
-	return res, nil
+	actor, err := s.sys.FindActor(ctx, req.Msg.Header.TargetActorID)
+	if err != nil {
+		return nil, err
+	}
+	send := metadata.ValueFromIncomingContext(ctx, sendMetadata)
+	async := len(send) != 0 && send[0] == "1"
+	if async {
+		// The message can outlive the RPC after it enters the actor queue
+		ctx = context.WithoutCancel(ctx)
+	}
+	mw := msg.NewBuilder(ctx).Build()
+	mw.Req = req.Msg
+	mw.Req.Header.PrevActorType = "GrpcAcceptor"
+	if async {
+		return &router.RouteRes{}, actor.Received(mw)
+	}
+	if err := localCall(actor, mw); err != nil {
+		return nil, err
+	}
+	return &router.RouteRes{Msg: mw.Res}, nil
 }

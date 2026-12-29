@@ -9,7 +9,6 @@ import (
 
 	"github.com/ljhe/scream/core"
 	"github.com/ljhe/scream/core/actor"
-	"github.com/ljhe/scream/core/node"
 	"github.com/ljhe/scream/tests/mock"
 	"github.com/stretchr/testify/assert"
 )
@@ -80,7 +79,8 @@ func TestActorTimer1(t *testing.T) {
 	}
 	loader := mock.BuildDefaultActorLoader(factory)
 
-	nod := node.BuildProcessWithOption(
+	atomic.StoreInt32(&tick1, 0)
+	nod := newTestNode(t,
 		core.NodeWithID("test-timer-1"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -110,7 +110,8 @@ func TestActorTimer2(t *testing.T) {
 	}
 	loader := mock.BuildDefaultActorLoader(factory)
 
-	nod := node.BuildProcessWithOption(
+	atomic.StoreInt32(&tick2, 0)
+	nod := newTestNode(t,
 		core.NodeWithID("test-timer-2"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -141,7 +142,8 @@ func TestActorTimer3(t *testing.T) {
 	}
 	loader := mock.BuildDefaultActorLoader(factory)
 
-	nod := node.BuildProcessWithOption(
+	atomic.StoreInt32(&tick3, 0)
+	nod := newTestNode(t,
 		core.NodeWithID("test-timer-3"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -173,7 +175,8 @@ func TestActorTimer4(t *testing.T) {
 	}
 	loader := mock.BuildDefaultActorLoader(factory)
 
-	nod := node.BuildProcessWithOption(
+	atomic.StoreInt32(&tick4, 0)
+	nod := newTestNode(t,
 		core.NodeWithID("test-timer-4"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
@@ -202,7 +205,8 @@ func TestActorTimer5(t *testing.T) {
 	}
 	loader := mock.BuildDefaultActorLoader(factory)
 
-	nod := node.BuildProcessWithOption(
+	atomic.StoreInt32(&tick5, 0)
+	nod := newTestNode(t,
 		core.NodeWithID("test-timer-5"),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),

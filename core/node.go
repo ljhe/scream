@@ -16,16 +16,32 @@ type INode interface {
 }
 
 type NodeParm struct {
-	ID      string // node's globally unique ID
-	Weight  int
-	Ip      string
-	Port    int
-	Tracer  tracer.ITracer
-	Loader  IActorLoader
-	Factory IActorFactory
+	ID            string // unique within ClusterID
+	ClusterID     string
+	EtcdEndpoints []string
+	Weight        int
+	Ip            string
+	Port          int
+	Tracer        tracer.ITracer
+	Loader        IActorLoader
+	Factory       IActorFactory
 }
 
 type NodeOption func(*NodeParm)
+
+// NodeWithEtcdEndpoints sets the client endpoints of a single etcd cluster
+func NodeWithEtcdEndpoints(endpoints ...string) NodeOption {
+	return func(p *NodeParm) {
+		p.EtcdEndpoints = append([]string{}, endpoints...)
+	}
+}
+
+// NodeWithClusterID isolates the discovery keys for a logical cluster
+func NodeWithClusterID(id string) NodeOption {
+	return func(p *NodeParm) {
+		p.ClusterID = id
+	}
+}
 
 func NodeWithServiceInfo(ip string, port int) NodeOption {
 	return func(p *NodeParm) {

@@ -2,139 +2,113 @@ package tests
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net"
-	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/ljhe/scream/3rd/log"
-	trdredis "github.com/ljhe/scream/3rd/redis"
+	"github.com/ljhe/scream/3rd/etcd"
 	"github.com/ljhe/scream/core"
+	"github.com/ljhe/scream/core/addressbook"
 	"github.com/ljhe/scream/core/node"
 	"github.com/ljhe/scream/def"
-	"github.com/redis/go-redis/v9"
+	"github.com/ljhe/scream/internal/etcdtest"
+	"github.com/ljhe/scream/router/msg"
+	"github.com/ljhe/scream/tests/mock"
+	"github.com/stretchr/testify/require"
 )
 
-func getFreePort() (int, error) {
-	addr, err := net.ResolveTCPAddr("tcp", "localhost:0")
-	if err != nil {
-		return 0, err
-	}
-	l, err := net.ListenTCP("tcp", addr)
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+func freePort(t testing.TB) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
-func makeNodeKey(nodid string) string {
-	return fmt.Sprintf("{node:%s}", nodid)
+func startDiscoveryNode(t *testing.T, endpoint, id string) core.INode {
+	t.Helper()
+	n := newClusterNode(t, endpoint,
+		core.NodeWithClusterID("test"), core.NodeWithID(id),
+		core.NodeWithServiceInfo("127.0.0.1", freePort(t)),
+		core.NodeWithLoader(loader), core.NodeWithFactory(factory))
+	require.NoError(t, n.Init())
+	return n
 }
 
-func printWeight() error {
-	// Get all node infos from the set
-	nodeInfoMap, err := trdredis.HGetAll(context.Background(), def.RedisAddressbookNodesField).Result()
-	if err != nil {
-		return fmt.Errorf("failed to get node infos: %v", err)
+func TestEtcdRemoteRouting(t *testing.T) {
+	endpoint := etcdtest.Start(t)
+	a := startDiscoveryNode(t, endpoint, "sender")
+	b := startDiscoveryNode(t, endpoint, "receiver")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	_, err := b.System().Loader("mockb").WithID("worker").Register(ctx)
+	require.NoError(t, err)
+	_, err = b.System().Loader("mockc").WithID("target").Register(ctx)
+	require.NoError(t, err)
+	_, err = a.System().Loader("mockc").WithID("target").Register(ctx)
+	require.ErrorIs(t, err, core.ErrActorRegisterRepeat)
+	require.ErrorIs(t, a.System().Unregister("target", "mockc"), addressbook.ErrUnknownActor)
+
+	// Send must work even before the first Call opens a gRPC connection
+	atomic.StoreInt64(&mock.BechmarkCallReceivedMessageCount, 0)
+	err = a.System().Send(def.SymbolWildcard, "mockb", "call_benchmark", msg.NewBuilder(ctx).Build())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt64(&mock.BechmarkCallReceivedMessageCount) == 1
+	}, 3*time.Second, 10*time.Millisecond)
+
+	for _, target := range []string{"target", def.SymbolWildcard, def.SymbolLocalFirst} {
+		m := msg.NewBuilder(ctx).Build()
+		require.NoError(t, a.System().Call(target, "mockc", "ping", m))
+		require.Equal(t, "target", m.Req.Header.TargetActorID)
+		require.Equal(t, "pong", msg.GetResCustomField[string](m, "pong"))
 	}
-
-	if len(nodeInfoMap) == 0 {
-		return fmt.Errorf("no nodes found")
-	}
-
-	pipe := trdredis.Pipeline()
-
-	// Prepare pipeline commands to get weights for all nodes
-	for nodeID := range nodeInfoMap {
-		pipe.HGet(context.Background(), makeNodeKey(nodeID), "total_weight")
-	}
-
-	// Execute pipeline
-	cmders, err := pipe.Exec(context.Background())
-	if err != nil {
-		return fmt.Errorf("pipeline execution failed: %v", err)
-	}
-
-	// Process results
-	i := 0
-	for nodeID, nodeInfoJSON := range nodeInfoMap {
-		if i >= len(cmders) {
-			break
-		}
-
-		var nodeInfo core.AddressInfo
-		if err := json.Unmarshal([]byte(nodeInfoJSON), &nodeInfo); err != nil {
-			log.WarnF("unable to unmarshal node info: %v", err)
-			i++
-			continue
-		}
-
-		weightStr, err := cmders[i].(*redis.StringCmd).Result()
-		if err != nil {
-			log.WarnF("unable to get weight for node %s: %v", nodeID, err)
-			i++
-			continue
-		}
-
-		weight, _ := strconv.Atoi(weightStr)
-		fmt.Println("node", nodeInfo.Node, "cur weight", weight)
-
-		i++
-	}
-
-	return nil
+	require.NoError(t, b.System().Unregister("target", "mockc"))
+	err = a.System().Call("target", "mockc", "ping", msg.NewBuilder(ctx).Build())
+	require.ErrorIs(t, err, addressbook.ErrUnknownActor)
+	stopNode(b)
+	_, err = a.System().AddressBook().GetByID(ctx, "worker")
+	require.ErrorIs(t, err, addressbook.ErrUnknownActor)
+	_, err = a.System().AddressBook().GetByID(ctx, "sender_MockDynamicPicker")
+	require.NoError(t, err)
 }
 
 func TestDynamicPicker(t *testing.T) {
-	for i := 0; i < 10; i++ {
-		go func(i int) {
-			id := "1000_" + strconv.Itoa(i)
-			p, _ := getFreePort()
-
-			nod := node.BuildProcessWithOption(
-				core.NodeWithID(id),
-				core.NodeWithWeight(10000),
-				core.NodeWithLoader(loader),
-				core.NodeWithFactory(factory),
-				core.NodeWithPort(p),
-			)
-
-			err := nod.Init()
-			if err != nil {
-				panic(fmt.Errorf("node init err %v", err.Error()))
-			}
-		}(i)
-	}
-	time.Sleep(time.Second)
-
-	id := "1000_x"
-	p, _ := getFreePort()
-
-	nod := node.BuildProcessWithOption(
-		core.NodeWithID(id),
-		core.NodeWithWeight(10000),
-		core.NodeWithLoader(loader),
-		core.NodeWithFactory(factory),
-		core.NodeWithPort(p),
-	)
-
-	err := nod.Init()
-	if err != nil {
-		panic(fmt.Errorf("node init err %v", err.Error()))
-	}
-
-	time.Sleep(time.Second)
-
-	for i := 0; i < 5; i++ {
-		err = nod.System().Loader("mocka").WithID(id + "_" + strconv.Itoa(i)).Picker(context.TODO())
-		if err != nil {
-			t.Logf("picker err %v", err.Error())
+	endpoint := etcdtest.Start(t)
+	a := startDiscoveryNode(t, endpoint, "heavy")
+	b := startDiscoveryNode(t, endpoint, "light")
+	ctx := t.Context()
+	_, err := a.System().Loader("mockb").WithID("existing").Register(ctx)
+	require.NoError(t, err)
+	require.NoError(t, a.System().Loader("mockc").WithID("requested").Picker(ctx))
+	require.Eventually(t, func() bool {
+		actors, err := a.System().AddressBook().GetByType(ctx, "mockc")
+		if err != nil || len(actors) != 1 || actors[0].Node != b.ID() {
+			return false
 		}
-	}
+		_, err = b.System().FindActor(ctx, actors[0].ActorId)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+}
 
-	time.Sleep(time.Second * 10)
-	_ = printWeight()
+func TestDiscoveryStartup(t *testing.T) {
+	endpoint := etcdtest.Start(t)
+	opts := []core.NodeOption{core.NodeWithEtcdEndpoints(endpoint), core.NodeWithID("one"),
+		core.NodeWithLoader(loader), core.NodeWithFactory(factory)}
+	listener, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	defer listener.Close()
+	// A failed bind must release the node ID immediately
+	_, err = node.NewProcess(append(opts, core.NodeWithPort(listener.Addr().(*net.TCPAddr).Port))...)
+	require.Error(t, err)
+	n, err := node.NewProcess(opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { stopNode(n) })
+	_, err = node.NewProcess(opts...)
+	require.ErrorIs(t, err, etcd.ErrAlreadyRegistered)
+	require.Same(t, n, node.Get())
+	_, err = node.NewProcess(append(opts, core.NodeWithEtcdEndpoints(""))...)
+	require.Error(t, err)
 }

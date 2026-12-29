@@ -2,6 +2,7 @@ package mock
 
 import (
 	"context"
+	"maps"
 
 	"github.com/ljhe/scream/3rd/log"
 	"github.com/ljhe/scream/core"
@@ -54,6 +55,7 @@ func (al *DefaultActorLoader) Builder(ty string, sys core.ISystem) core.IActorBu
 		IActorLoader:     al,
 	}
 
+	builder.Options = maps.Clone(ac.Options)
 	return builder
 }
 

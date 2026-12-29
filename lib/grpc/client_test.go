@@ -51,6 +51,21 @@ func setupMockServer(t *testing.T, mockService *MockService) (*grpc.Server, *buf
 	return s, lis
 }
 
+func TestClientCloseDiscoveredConnection(t *testing.T) {
+	client := BuildClientWithOption()
+	conn, err := client.connect("127.0.0.1:1")
+	if !assert.NoError(t, err) {
+		return
+	}
+	reused, err := client.connect("127.0.0.1:1")
+	assert.NoError(t, err)
+	assert.Same(t, conn, reused)
+	assert.NoError(t, client.Close())
+	assert.NoError(t, client.Close())
+	_, err = client.connect("127.0.0.1:1")
+	assert.Error(t, err)
+}
+
 func TestClient_Call(t *testing.T) {
 	tests := []struct {
 		name        string
