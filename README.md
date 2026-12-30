@@ -24,7 +24,7 @@ Scream 是一个基于 **Actor 模型** 的分布式运行时框架（仍在积�
 │  ├── NodeParm                       │
 │  │   ID / IP / Port / Weight        │
 │  │   Loader / Factory               │
-│  │   EtcdEndpoints / ClusterID       │
+│  │   EtcdEndpoints / ClusterID      │
 │  └── sys (ISystem)                  │
 │      ├── Actor                      │
 │      ├── AddressBook (etcd)         │
@@ -94,10 +94,10 @@ func (a *myActor) Init(ctx context.Context) {
 
 在创建节点前，给工厂中的 `core.ActorConstructor` 设置 `Kind`。节点启动时按 `Name` 读取类别，发送端和接收端应配置一致。未声明的类型按 Service 路由。`Dynamic` 仍由 Loader 用于控制启动时是否创建实例。
 
-| 类别 | 注册与注销 | 默认寻址 |
+| 类别 | 注册与注销 | 寻址方式 |
 | --- | --- | --- |
-| `core.ActorKindService`（零值） | etcd 索引、节点权重、数量限制 | 精确 ID 优先本地，未命中查 etcd，支持 `?` 和 `~` |
-| `core.ActorKindVirtual` | 只维护本地实例，不计入 etcd 节点权重 | 仅接受精确 ID，默认只查本机，缺失返回 `addressbook.ErrUnknownActor` |
+| `core.ActorKindService`（零值） | AddressBook 维护 etcd 索引、节点权重和数量限制 | 固定走服务寻址。精确 ID 优先本地，未命中查地址簿，支持 `?` 和 `~` |
+| `core.ActorKindVirtual` | 只维护本地实例，不计入 etcd 节点权重 | 仅接受精确 ID。默认只查本机，缺失返回 `addressbook.ErrUnknownActor`。跨节点寻址使用 `SetVirtualResolver` |
 
 ```go
 player := &core.ActorConstructor{
@@ -110,25 +110,25 @@ player := &core.ActorConstructor{
 
 Virtual 实例仍需在目标节点显式调用 `sys.Loader("player").WithID(id).Register(ctx)`。同一节点的所有类别共用 ID 空间，建议使用 `player-42` 等带类型前缀的 ID。Virtual 不支持 `NodeUnique` 和 `GlobalQuantityLimit`，目前也没有跨节点唯一性保证、自动激活或空闲回收。节点自身仍使用 etcd 注册。
 
-#### 运行时切换寻址策略
+#### 配置 Virtual Actor 寻址
 
-在发送节点调用 `sys.SetResolver(kind, resolver)`。下面假设所有玩家实例都已经注册在 game-b 上。
+在发送节点调用 `sys.SetVirtualResolver(resolver)`。同一个回调处理该节点发出的所有 Virtual Actor 请求，可按 `req.ActorType` 和 `req.ActorID` 选择目标节点。Service Actor 始终使用框架内置的本地查询和 AddressBook。
+
+下面的示例假设只有玩家一种 Virtual Actor，且玩家实例都已经注册在 game-b 上。
 
 ```go
 func routePlayers(ctx context.Context, req core.RouteRequest) (core.AddressInfo, error) {
-    // 实际业务可根据 req.ActorType 和 req.ActorID 查询路由表。
     return core.AddressInfo{Node: "game-b", Ip: "10.0.0.12", Port: 8080}, nil
 }
 
-// 在节点初始化或路由配置变更时调用一次。
 func configureRouting(sys core.ISystem) error {
-    return sys.SetResolver(core.ActorKindVirtual, routePlayers)
+    return sys.SetVirtualResolver(routePlayers)
 }
 ```
 
-- 切换策略时再次调用同一个接口，传 `nil` 恢复该类别的默认策略。策略只影响当前节点后续的 `Call` 和 `Send`，不会迁移实例或改变注册方式。已经开始寻址的请求可继续使用原策略。
-- 自定义策略优先于本地命中，可并发执行。返回 `AddressInfo{Node: req.NodeID}` 表示投递到本机。远程目标需要节点 ID、IP 和端口。精确 ID 由框架补齐，Service 通配符必须返回具体的 `ActorId`。接收端只按指定 ID 和类型投递，不再转发。
-- 策略返回错误时直接向调用方返回，不回退到其他策略。自定义 `core.ISystem` 实现需要补充 `SetResolver` 方法。
+- 调用 `sys.SetVirtualResolver(nil)` 恢复仅本机寻址。切换只影响后续的 `Call` 和 `Send`，不会迁移实例或改变注册方式。已开始寻址的请求可继续使用原策略。
+- 自定义策略优先于本地命中，可并发执行。返回 `core.AddressInfo{Node: req.NodeID}` 表示投递到本机。远程目标需要节点 ID、IP 和端口。框架会补齐原请求的 Actor ID，接收端只按指定 ID 和类型投递。
+- 策略返回错误时直接向调用方返回，不回退到本地或 etcd。自行实现 `core.ISystem` 时需要提供 `SetVirtualResolver(core.Resolver) error`。
 
 ### Call 与 Send
 
@@ -141,12 +141,12 @@ func configureRouting(sys core.ISystem) error {
 
 **Call 适用场景**：需要返回值、或必须等待处理完成。
 
-路由符号（`def/system_def.go`）：
+以下路由符号仅适用于 Service Actor，定义见 `def/system_def.go`。
 
 | 符号 | 含义 |
 |------|------|
 | `?` (`SymbolWildcard`) | 在地址簿中优先选本节点的同类 Actor，否则从低权重节点中选择 |
-| `~` (`SymbolLocalFirst`) | 先查本地运行中的 Actor，未命中再查 etcd |
+| `~` (`SymbolLocalFirst`) | 先查本地运行中的 Actor，未命中再查 AddressBook 的本地缓存 |
 | `#` (`SymbolGroup`) | 分组符号预留，尚未实现组投递 |
 | `*` (`SymbolAll`) | 广播符号预留，尚未实现广播 |
 
@@ -158,8 +158,10 @@ func configureRouting(sys core.ISystem) error {
 
 - 每个节点使用独立的 etcd 客户端。默认连接 `127.0.0.1:2379`，逻辑集群名为 `default`。需要互相发现的节点应连接同一个 etcd 集群并使用相同的 `ClusterID`。
 - 节点创建时注册并自动续租。Service Actor 的 ID 索引、类型索引和节点负载在同一事务中更新。退出时撤销本节点租约，进程异常退出后由 etcd 回收。
-- 精确 ID 命中本地 Actor 时直接投递。跨节点调用通过 etcd 查地址，再经 gRPC 投递。跨机器部署请将示例中的两个回环地址分别换成可达的 etcd 地址和本机对外服务 IP。
-- 总权重为节点初始权重加已注册 Actor 权重之和。动态选址优先选择总权重低的节点，同权重时优先选择该类型实例较少的节点。
+- 每个 AddressBook 启动时从 etcd 获取一次节点和 Service Actor 快照，之后用 Watch 同步变更。按 ID、类型、数量、通配符和负载查询都读本地缓存，未命中也不会逐次访问 etcd。
+- 本节点注册或注销成功后可立即查到结果，其他节点会有短暂的同步延迟。连接中断时缓存可能保留已下线的地址，恢复流程见[地址簿本地缓存](core/addressbook/README.md#本地缓存与一致性)。
+- Service Actor 的精确 ID 命中本地时直接投递。跨节点调用通过 AddressBook 获取地址，再经 gRPC 投递。跨机器部署请将示例中的两个回环地址分别换成可达的 etcd 地址和本机对外服务 IP。
+- 总权重为节点初始权重加已注册 Service Actor 权重之和。动态选址优先选择总权重低的节点，同权重时优先选择该类型实例较少的节点。
 - 服务发现不读写 Redis。使用 `Pub`、`Sub` 等 Redis Streams 功能时仍需配置 Redis。
 
 动态 Actor 创建流程：
@@ -291,6 +293,7 @@ log.InfoF("node %s listen %s", nodeID, addr)
 | `send_test.go` | Send 异步语义（不阻塞调用方） |
 | `core/addressbook/addressbook_test.go` | 节点租约、索引一致性、注册上限、权重和集群隔离 |
 | `tests/addressbook_test.go` | 跨节点 Call/Send、动态 Picker、启动失败回滚和退出清理 |
+| `tests/resolver_test.go` | Virtual Actor 本地与远程寻址、策略重置、Service Actor 寻址隔离 |
 | `pubsub_test.go` | 发布订阅 |
 | `timer_test.go` | Actor 定时器 |
 | `reenter_test.go` | 重入异步调用 |

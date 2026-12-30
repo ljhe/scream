@@ -15,17 +15,18 @@ var ErrActorRegisterRepeat = errors.New("[system] register actor repeat")
 
 type RouteRequest struct {
 	NodeID    string // sending node
-	ActorID   string // exact ID or service routing symbol
+	ActorID   string // exact Virtual Actor ID
 	ActorType string
 }
 
-// Resolver selects a destination for Call and Send. It must be safe for concurrent use.
-// For exact requests the runtime fills in ActorId. Wildcards require a concrete ActorId.
+// Resolver selects the destination node for Virtual Actor calls and sends
+// It must be safe for concurrent use and may omit ActorId from the result
 type Resolver func(context.Context, RouteRequest) (AddressInfo, error)
 
 type ISystem interface {
-	// SetResolver replaces one kind's resolver on this node. Nil restores its default.
-	SetResolver(ActorKind, Resolver) error
+	// SetVirtualResolver sets this node's Virtual Actor routing policy
+	// Passing nil restores local-only lookup
+	SetVirtualResolver(Resolver) error
 
 	Register(context.Context, IActorBuilder) (IActor, error)
 	Unregister(id, ty string) error

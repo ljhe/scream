@@ -24,20 +24,20 @@ import (
 )
 
 type NormalSystem struct {
-	addressbook  *addressbook.AddressBook
-	actoridmap   map[string]core.IActor
-	services     map[string]core.IActor // keep local-first scans independent of virtual actor count
-	registering  map[string]bool
-	kinds        map[string]core.ActorKind
-	resolvers    map[core.ActorKind]core.Resolver
-	client       *grpc.Client
-	ps           *pubsub.Pubsub
-	acceptor     *Acceptor
-	loader       core.IActorLoader
-	nodeID       string
-	closed       bool
-	unregisterMu sync.Mutex
-	trac         tracer.ITracer
+	addressbook     *addressbook.AddressBook
+	actoridmap      map[string]core.IActor
+	services        map[string]core.IActor // keep local-first scans independent of virtual actor count
+	registering     map[string]bool
+	kinds           map[string]core.ActorKind
+	virtualResolver core.Resolver
+	client          *grpc.Client
+	ps              *pubsub.Pubsub
+	acceptor        *Acceptor
+	loader          core.IActorLoader
+	nodeID          string
+	closed          bool
+	unregisterMu    sync.Mutex
+	trac            tracer.ITracer
 
 	sync.RWMutex
 }
@@ -71,7 +71,6 @@ func buildSystemWithOption(p core.NodeParm) (*NormalSystem, error) {
 	sys := &NormalSystem{
 		kinds:       kinds,
 		registering: make(map[string]bool),
-		resolvers:   make(map[core.ActorKind]core.Resolver),
 		services:    make(map[string]core.IActor),
 		actoridmap:  make(map[string]core.IActor),
 		nodeID:      p.ID, trac: p.Tracer,

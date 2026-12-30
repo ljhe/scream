@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -36,6 +37,19 @@ func startDiscoveryNode(t *testing.T, endpoint, id string) core.INode {
 	return n
 }
 
+// Wait for peer discovery without replaying any business messages
+func waitForService(t *testing.T, book core.IAddressBook, id, node string) {
+	t.Helper()
+	ctx := t.Context()
+	require.Eventually(t, func() bool {
+		info, err := book.GetByID(ctx, id)
+		if node == "" {
+			return errors.Is(err, addressbook.ErrUnknownActor)
+		}
+		return err == nil && info.Node == node
+	}, 5*time.Second, 10*time.Millisecond, "service %q on node %q", id, node)
+}
+
 func TestEtcdRemoteRouting(t *testing.T) {
 	endpoint := etcdtest.Start(t)
 	a := startDiscoveryNode(t, endpoint, "sender")
@@ -50,6 +64,7 @@ func TestEtcdRemoteRouting(t *testing.T) {
 	_, err = a.System().Loader("mockc").WithID("target").Register(ctx)
 	require.ErrorIs(t, err, core.ErrActorRegisterRepeat)
 	require.ErrorIs(t, a.System().Unregister("target", "mockc"), addressbook.ErrUnknownActor)
+	waitForService(t, a.System().AddressBook(), "target", b.ID())
 
 	// Send must work even before the first Call opens a gRPC connection
 	atomic.StoreInt64(&mock.BechmarkCallReceivedMessageCount, 0)
@@ -66,11 +81,11 @@ func TestEtcdRemoteRouting(t *testing.T) {
 		require.Equal(t, "pong", msg.GetResCustomField[string](m, "pong"))
 	}
 	require.NoError(t, b.System().Unregister("target", "mockc"))
+	waitForService(t, a.System().AddressBook(), "target", "")
 	err = a.System().Call("target", "mockc", "ping", msg.NewBuilder(ctx).Build())
 	require.ErrorIs(t, err, addressbook.ErrUnknownActor)
 	stopNode(b)
-	_, err = a.System().AddressBook().GetByID(ctx, "worker")
-	require.ErrorIs(t, err, addressbook.ErrUnknownActor)
+	waitForService(t, a.System().AddressBook(), "worker", "")
 	_, err = a.System().AddressBook().GetByID(ctx, "sender_MockDynamicPicker")
 	require.NoError(t, err)
 }
@@ -80,6 +95,7 @@ func TestDynamicPicker(t *testing.T) {
 	a := startDiscoveryNode(t, endpoint, "heavy")
 	b := startDiscoveryNode(t, endpoint, "light")
 	ctx := t.Context()
+	waitForService(t, a.System().AddressBook(), "light_MockDynamicPicker", b.ID())
 	_, err := a.System().Loader("mockb").WithID("existing").Register(ctx)
 	require.NoError(t, err)
 	require.NoError(t, a.System().Loader("mockc").WithID("requested").Picker(ctx))

@@ -42,6 +42,10 @@ type AddressBook struct {
 	lease   clientv3.LeaseID
 	prefix  string
 	nodeKey string
+
+	cache     addressCache
+	stopWatch context.CancelFunc
+	watchDone chan struct{}
 }
 
 var _ core.IAddressBook = (*AddressBook)(nil)
@@ -93,6 +97,12 @@ func Open(ctx context.Context, info core.AddressInfo, cfg Config) (*AddressBook,
 		_ = sd.Close()
 		return nil, fmt.Errorf("addressbook: register node %q: %w", info.Node, err)
 	}
+	revision, err := ab.loadSnapshot(ctx)
+	if err != nil {
+		_ = sd.Close()
+		return nil, fmt.Errorf("addressbook: load initial snapshot: %w", err)
+	}
+	ab.startWatch(revision + 1)
 	return ab, nil
 }
 
@@ -206,6 +216,7 @@ func (ab *AddressBook) update(ctx context.Context, id string, record *actorRecor
 			return fmt.Errorf("addressbook: update actor %q: %w", id, err)
 		}
 		if result.Succeeded {
+			ab.cache.commit(result.Header.Revision, node, id, record)
 			return nil
 		}
 		// A concurrent change won the transaction. Read its result before retrying
@@ -214,5 +225,8 @@ func (ab *AddressBook) update(ctx context.Context, id string, record *actorRecor
 
 // Clear retires this node and its indexes without touching other sessions
 func (ab *AddressBook) Clear(ctx context.Context) error {
+	ab.stopWatch()
+	<-ab.watchDone
+	ab.cache.close()
 	return ab.sd.CloseContext(ctx)
 }

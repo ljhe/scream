@@ -54,7 +54,7 @@ func TestActorResolvers(t *testing.T) {
 		require.Equal(t, "a", req.NodeID)
 		return core.AddressInfo{Node: "b", Ip: "127.0.0.1", Port: port}, nil
 	}
-	require.NoError(t, a.SetResolver(core.ActorKindVirtual, remote))
+	require.NoError(t, a.SetVirtualResolver(remote))
 	require.NoError(t, call(a))
 	for _, symbol := range []string{def.SymbolWildcard, def.SymbolLocalFirst, def.SymbolAll, def.SymbolGroup} {
 		require.Error(t, a.Send(symbol, "mockc", "ping", msg.NewBuilder(ctx).Build()))
@@ -86,21 +86,50 @@ func TestActorResolvers(t *testing.T) {
 	require.EqualValues(t, 1, created.Load())
 	require.NoError(t, b.Unregister(id, "mockc"))
 	require.Error(t, call(a)) // remote override still wins over the local mailbox
-	require.NoError(t, a.SetResolver(core.ActorKindVirtual, nil))
+	blocked := errors.New("virtual routing disabled")
+	require.NoError(t, a.SetVirtualResolver(func(context.Context, core.RouteRequest) (core.AddressInfo, error) {
+		return core.AddressInfo{}, blocked
+	}))
+	require.ErrorIs(t, call(a), blocked)
+	require.NoError(t, a.SetVirtualResolver(nil))
 	require.NoError(t, call(a))
 	require.NoError(t, a.Unregister(id, "mockc"))
 	require.ErrorIs(t, call(a), addressbook.ErrUnknownActor)
 
-	_, err = a.Loader("mocka").WithID("service").Register(ctx)
-	require.NoError(t, err)
-	_, err = b.AddressBook().GetByID(ctx, "service")
-	require.NoError(t, err)
-	blocked := errors.New("routing disabled")
-	require.NoError(t, a.SetResolver(core.ActorKindService, func(context.Context, core.RouteRequest) (core.AddressInfo, error) {
+	var stopped sync.WaitGroup
+	a.Exit(&stopped)
+	stopped.Wait()
+	require.Error(t, a.SetVirtualResolver(remote))
+}
+
+func TestServiceRoutingIgnoresVirtualResolver(t *testing.T) {
+	endpoint := etcdtest.Start(t)
+	ctx := t.Context()
+	a := startDiscoveryNode(t, endpoint, "a").System()
+	b := startDiscoveryNode(t, endpoint, "b").System()
+	blocked := errors.New("virtual routing disabled")
+	require.NoError(t, a.SetVirtualResolver(func(context.Context, core.RouteRequest) (core.AddressInfo, error) {
 		return core.AddressInfo{}, blocked
 	}))
-	require.ErrorIs(t, a.Send("service", "mocka", "ping", msg.NewBuilder(ctx).Build()), blocked)
-	require.ErrorIs(t, call(a), addressbook.ErrUnknownActor)
-	require.NoError(t, a.SetResolver(core.ActorKindService, nil))
-	require.Error(t, a.SetResolver(core.ActorKind(99), nil))
+	_, err := b.Loader("mockc").WithID("remote").Register(ctx)
+	require.NoError(t, err)
+	waitForService(t, a.AddressBook(), "remote", "b")
+	check := func(target, want string) {
+		t.Helper()
+		m := msg.NewBuilder(ctx).Build()
+		require.NoError(t, a.Call(target, "mockc", "ping", m))
+		require.Equal(t, want, m.Req.Header.TargetActorID)
+		require.Equal(t, "pong", msg.GetResCustomField[string](m, "pong"))
+	}
+	check("remote", "remote")
+	check(def.SymbolWildcard, "remote")
+	check(def.SymbolLocalFirst, "remote")
+	require.NoError(t, a.Send("remote", "mockc", "ping", msg.NewBuilder(ctx).Build()))
+
+	_, err = a.Loader("mockc").WithID("local").Register(ctx)
+	require.NoError(t, err)
+	check("local", "local")
+	check(def.SymbolLocalFirst, "local")
+	check(def.SymbolWildcard, "local")
+	require.ErrorIs(t, a.Send("missing", "mockc", "ping", msg.NewBuilder(ctx).Build()), addressbook.ErrUnknownActor)
 }

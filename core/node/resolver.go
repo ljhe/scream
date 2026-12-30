@@ -19,22 +19,19 @@ func exactID(id string) bool {
 	return strings.TrimSpace(id) != ""
 }
 
-func (sys *NormalSystem) SetResolver(kind core.ActorKind, resolver core.Resolver) error {
-	if kind != core.ActorKindService && kind != core.ActorKindVirtual {
-		return fmt.Errorf("system: unknown actor kind %d", kind)
-	}
+func (sys *NormalSystem) SetVirtualResolver(resolver core.Resolver) error {
 	sys.Lock()
 	defer sys.Unlock()
 	if sys.closed {
 		return errors.New("system: node closed")
 	}
-	sys.resolvers[kind] = resolver
+	sys.virtualResolver = resolver
 	return nil
 }
 
 func (sys *NormalSystem) resolve(ctx context.Context, id, ty string) (core.IActor, core.AddressInfo, error) {
-	kind := sys.kinds[ty]
-	if kind == core.ActorKindVirtual && !exactID(id) {
+	virtual := sys.kinds[ty] == core.ActorKindVirtual
+	if virtual && !exactID(id) {
 		return nil, core.AddressInfo{}, errors.New("system: virtual actor requires an exact ID")
 	}
 	sys.RLock()
@@ -42,42 +39,49 @@ func (sys *NormalSystem) resolve(ctx context.Context, id, ty string) (core.IActo
 		sys.RUnlock()
 		return nil, core.AddressInfo{}, errors.New("system: node closed")
 	}
-	resolver := sys.resolvers[kind]
-	if resolver == nil {
-		// Keep the default local fast path under one read lock.
-		var local core.IActor
-		switch id {
-		case def.SymbolLocalFirst:
-			for _, a := range sys.services {
-				if a.Type() == ty {
-					local = a
-					break
-				}
-			}
-		case def.SymbolWildcard:
-		default:
+	var local core.IActor
+	var resolver core.Resolver
+	switch {
+	case virtual:
+		resolver = sys.virtualResolver
+		if resolver == nil {
 			local = sys.actoridmap[id]
 		}
-		sys.RUnlock()
-		if local != nil && local.Type() == ty {
-			return local, core.AddressInfo{}, nil
+	case id == def.SymbolLocalFirst:
+		for _, a := range sys.services {
+			if a.Type() == ty {
+				local = a
+				break
+			}
 		}
-		if kind == core.ActorKindVirtual {
-			return nil, core.AddressInfo{}, addressbook.ErrUnknownActor
-		}
-		resolver = sys.resolveService
-	} else {
-		sys.RUnlock()
+	case id != def.SymbolWildcard:
+		local = sys.services[id]
+	}
+	sys.RUnlock()
+	if local != nil && local.Type() == ty {
+		return local, core.AddressInfo{}, nil
 	}
 
-	// A custom resolver owns even local hits. Never invoke user code under the system lock.
-	info, err := resolver(ctx, core.RouteRequest{NodeID: sys.nodeID, ActorID: id, ActorType: ty})
+	// Run the callback or address book query outside the system lock
+	var info core.AddressInfo
+	var err error
+	switch {
+	case virtual:
+		if resolver == nil {
+			return nil, core.AddressInfo{}, addressbook.ErrUnknownActor
+		}
+		info, err = resolver(ctx, core.RouteRequest{NodeID: sys.nodeID, ActorID: id, ActorType: ty})
+	case id == def.SymbolWildcard || id == def.SymbolLocalFirst:
+		info, err = sys.addressbook.GetWildcardActor(ctx, sys.nodeID, ty)
+	default:
+		info, err = sys.addressbook.GetByID(ctx, id)
+	}
 	if err != nil {
 		return nil, core.AddressInfo{}, err
 	}
 	if exactID(id) {
 		if info.ActorId != "" && info.ActorId != id {
-			return nil, core.AddressInfo{}, fmt.Errorf("system: resolver changed actor ID %q", id)
+			return nil, core.AddressInfo{}, fmt.Errorf("system: route changed actor ID %q", id)
 		}
 		info.ActorId = id
 	}
@@ -95,11 +99,4 @@ func (sys *NormalSystem) resolve(ctx context.Context, id, ty string) (core.IActo
 		return nil, core.AddressInfo{}, fmt.Errorf("system: invalid remote address for %q", info.Node)
 	}
 	return nil, info, nil
-}
-
-func (sys *NormalSystem) resolveService(ctx context.Context, req core.RouteRequest) (core.AddressInfo, error) {
-	if req.ActorID == def.SymbolWildcard || req.ActorID == def.SymbolLocalFirst {
-		return sys.addressbook.GetWildcardActor(ctx, req.NodeID, req.ActorType)
-	}
-	return sys.addressbook.GetByID(ctx, req.ActorID)
 }

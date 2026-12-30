@@ -2,6 +2,7 @@ package addressbook
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -22,6 +23,18 @@ func openBook(t *testing.T, endpoint, cluster, id string) *AddressBook {
 	return ab
 }
 
+func waitForActor(t *testing.T, ab *AddressBook, id, node string) {
+	t.Helper()
+	ctx := t.Context()
+	require.Eventually(t, func() bool {
+		info, err := ab.GetByID(ctx, id)
+		if node == "" {
+			return errors.Is(err, ErrUnknownActor)
+		}
+		return err == nil && info.Node == node
+	}, 5*time.Second, 10*time.Millisecond, "actor %q on node %q", id, node)
+}
+
 func TestAddressBookLifecycle(t *testing.T) {
 	endpoint := etcdtest.Start(t)
 	ctx := t.Context()
@@ -36,6 +49,7 @@ func TestAddressBookLifecycle(t *testing.T) {
 	require.ErrorIs(t, b.Register(ctx, "another", id, 1), core.ErrActorRegisterRepeat)
 	require.NoError(t, separate.Register(ctx, "another", id, 1))
 	require.ErrorIs(t, b.Unregister(ctx, id, 7), ErrNotOwner)
+	waitForActor(t, b, id, "a")
 	addr, err := b.GetByID(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, core.AddressInfo{ActorId: id, ActorTy: "user/v1", Node: "a", Ip: "127.0.0.1", Port: 8888}, addr)
@@ -46,10 +60,12 @@ func TestAddressBookLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, count)
 
-	light, err := a.GetLowWeightNodeForActor(ctx, "user/v1")
-	require.NoError(t, err)
-	require.Equal(t, "b", light.Node)
+	require.Eventually(t, func() bool {
+		light, err := a.GetLowWeightNodeForActor(ctx, "user/v1")
+		return err == nil && light.Node == "b"
+	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, b.Register(ctx, "user/v1", "user/102", 3))
+	waitForActor(t, a, "user/102", "b")
 	local, err := a.GetWildcardActor(ctx, "a", "user/v1")
 	require.NoError(t, err)
 	require.Equal(t, "a", local.Node)
@@ -58,13 +74,13 @@ func TestAddressBookLifecycle(t *testing.T) {
 	require.Equal(t, "b", remote.Node)
 	require.NoError(t, a.Unregister(ctx, id, 0))
 	require.ErrorIs(t, a.Unregister(ctx, id, 7), ErrUnknownActor)
-	light, err = b.GetLowWeightNodeForActor(ctx, "user/v1")
+	waitForActor(t, b, id, "")
+	light, err := b.GetLowWeightNodeForActor(ctx, "user/v1")
 	require.NoError(t, err)
 	require.Equal(t, "a", light.Node)
 
 	require.NoError(t, b.Clear(ctx))
-	_, err = a.GetByID(ctx, "user/102")
-	require.ErrorIs(t, err, ErrUnknownActor)
+	waitForActor(t, a, "user/102", "")
 	_, err = a.GetWildcardActor(ctx, "a", "user/v1")
 	require.ErrorIs(t, err, ErrUnknownActor)
 	other, err := separate.GetByID(ctx, id)
@@ -92,9 +108,10 @@ func TestConcurrentRegistrationLimits(t *testing.T) {
 	}
 	require.NoError(t, first)
 	require.ErrorIs(t, second, ErrTypeLimit)
-	count, err := b.GetActorTypeCount(ctx, "singleton")
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
+	require.Eventually(t, func() bool {
+		count, err := b.GetActorTypeCount(ctx, "singleton")
+		return err == nil && count == 1
+	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, a.RegisterWithLimits(ctx, "unique", "one", 2, 0, true))
 	require.ErrorIs(t, a.RegisterWithLimits(ctx, "unique", "two", 2, 0, true), ErrTypeLimit)
 	require.NoError(t, b.RegisterWithLimits(ctx, "unique", "two", 2, 0, true))
@@ -106,6 +123,7 @@ func TestLostLeaseAndNodeReplacement(t *testing.T) {
 	old := openBook(t, endpoint, "cluster", "old")
 	observer := openBook(t, endpoint, "cluster", "observer")
 	require.NoError(t, old.Register(ctx, "kind", "id", 1))
+	waitForActor(t, observer, "id", "old")
 
 	// Revoke from an independent client to simulate the server expiring an abandoned lease
 	_, err := observer.sd.Cli.Revoke(ctx, old.lease)
@@ -115,6 +133,7 @@ func TestLostLeaseAndNodeReplacement(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, resp.Count)
 	}
+	waitForActor(t, observer, "id", "")
 	replacement := openBook(t, endpoint, "cluster", "old")
 	require.NoError(t, replacement.Register(ctx, "kind", "id", 1))
 	require.ErrorIs(t, old.Unregister(ctx, "id", 1), ErrLeaseLost)
@@ -123,8 +142,7 @@ func TestLostLeaseAndNodeReplacement(t *testing.T) {
 	resp, err := observer.sd.KV.Get(ctx, replacement.prefix, clientv3.WithPrefix())
 	require.NoError(t, err)
 	require.Equal(t, int64(4), resp.Count)
-	_, err = observer.GetByID(ctx, "id")
-	require.NoError(t, err)
+	waitForActor(t, observer, "id", "old")
 }
 
 func TestPickNode(t *testing.T) {
@@ -153,6 +171,7 @@ func TestAddressBookLeaseExpiry(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = owner.Clear(context.Background()) })
 	require.NoError(t, owner.Register(ctx, "kind", "actor", 5))
+	waitForActor(t, observer, "actor", "worker")
 	// Break the connection without revoking the lease to exercise actual TTL expiry
 	require.NoError(t, owner.sd.Cli.Close())
 	_, err = observer.GetByID(ctx, "actor")
@@ -161,6 +180,10 @@ func TestAddressBookLeaseExpiry(t *testing.T) {
 		resp, err := observer.sd.KV.Get(ctx, observer.prefix, clientv3.WithPrefix())
 		return err == nil && len(resp.Kvs) == 1 && string(resp.Kvs[0].Key) == observer.nodeKey
 	}, 20*time.Second, 200*time.Millisecond)
+	waitForActor(t, observer, "actor", "")
+	count, err := observer.GetActorTypeCount(ctx, "kind")
+	require.NoError(t, err)
+	require.Zero(t, count)
 }
 
 func TestAddressBookValidation(t *testing.T) {

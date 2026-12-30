@@ -68,9 +68,17 @@ err = sd.Watch(watchCtx, "services/game/", func(key string, value []byte) {
 - `NewServiceDiscoveryWithEndpoints(addrs ...string)` 支持同一 etcd 集群的多个客户端地址。`NewServiceDiscovery(addr)` 保留单地址用法。
 - `RegisterWithLease(ctx, key, value)` 返回由当前实例续期的租约 ID。地址簿用 `clientv3.WithLease(id)` 把节点和 Actor 的关联键挂在同一租约下，避免为每个 Actor 单独续期。
 - `CloseContext(ctx)` 用传入的截止时间限制撤租，最长等待 5 秒。无论撤租是否成功，客户端都会关闭。已失效的租约按已清理处理。
-- 仅注册节点键时使用上述租约接口。Actor 索引和权重通过 `KV.Txn` 更新。查询直接使用 `KV.Get` 或只读事务，确保已成功提交的变更可立即查询。
+- 仅注册节点键时使用上述租约接口。Actor 索引和权重通过 `KV.Txn` 更新。框架的 [AddressBook](../../core/addressbook/README.md#本地缓存与一致性) 通过只读事务加载快照，再使用 `sd.Cli.Watch` 从下一版本同步变更。日常寻址使用各节点自己的缓存。
 
 请通过节点的 `System().Unregister` 注销 Actor。直接调用 `DelServices` 删除节点注册键会撤销该键关联的整个租约，影响同一租约上的所有记录。
+
+## 节点宕机后仍可能选中旧地址
+
+正常退出时，节点会主动撤销租约。突然宕机后，节点无法主动撤租，也无法继续续租。etcd 在租约过期后才会删除节点及其 Service Actor 记录，其他节点收到 Watch 删除事件后才会清理本地地址簿。默认租约为 10 秒，从宕机到缓存清理的实际时间还取决于最后一次续租、etcd 的过期检查和 Watch 同步延迟。
+
+**当前影响**　从宕机到缓存清理期间，`Call` 和 `Send` 仍可能选中失效地址。即使主动查询 etcd，租约过期前也可能读到同一地址。gRPC 调用失败后，框架会把错误返回给调用方，后续请求仍可能选中该节点。
+
+**待评估的方案**　是否为远程调用设置默认超时，在连续连接失败后暂时避开该节点，以及如何判断节点已经恢复。一次调用失败不足以确认节点宕机，也不能确定业务是否已执行。若考虑重新选址并重试，还需明确哪些请求具备幂等性或去重保障。
 
 ## 测试
 
