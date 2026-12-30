@@ -181,9 +181,19 @@ type IActorBuilder interface {
 	Picker(context.Context) error
 }
 
+type ActorKind uint8
+
+const (
+	// ActorKindService keeps existing constructors on the service discovery path.
+	ActorKindService ActorKind = iota
+	// ActorKindVirtual has a local mailbox without a per-instance etcd record.
+	ActorKindVirtual
+)
+
 type ActorConstructor struct {
 	ID   string
 	Name string
+	Kind ActorKind
 
 	// Weight occupied by the actor, weight algorithm reference: 2c4g (pod = 2 * 4 * 1000)
 	Weight int

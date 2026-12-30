@@ -12,7 +12,6 @@ import (
 	"github.com/ljhe/scream/3rd/log"
 	"github.com/ljhe/scream/core"
 	"github.com/ljhe/scream/core/addressbook"
-	"github.com/ljhe/scream/def"
 	"github.com/ljhe/scream/lib/grpc"
 	"github.com/ljhe/scream/lib/pubsub"
 	"github.com/ljhe/scream/lib/span"
@@ -27,6 +26,10 @@ import (
 type NormalSystem struct {
 	addressbook  *addressbook.AddressBook
 	actoridmap   map[string]core.IActor
+	services     map[string]core.IActor // keep local-first scans independent of virtual actor count
+	registering  map[string]bool
+	kinds        map[string]core.ActorKind
+	resolvers    map[core.ActorKind]core.Resolver
 	client       *grpc.Client
 	ps           *pubsub.Pubsub
 	acceptor     *Acceptor
@@ -48,6 +51,13 @@ func buildSystemWithOption(p core.NodeParm) (*NormalSystem, error) {
 	if p.Ip == "" || p.Port < 0 || p.Port > 65535 {
 		return nil, fmt.Errorf("system: invalid service address %q port %d", p.Ip, p.Port)
 	}
+	kinds := make(map[string]core.ActorKind)
+	for _, c := range p.Factory.GetActors() {
+		if c.Kind != core.ActorKindService && c.Kind != core.ActorKindVirtual {
+			return nil, fmt.Errorf("system: invalid actor kind %d for %q", c.Kind, c.Name)
+		}
+		kinds[c.Name] = c.Kind
+	}
 	ab, err := addressbook.Open(context.Background(),
 		core.AddressInfo{Node: p.ID, Ip: p.Ip, Port: p.Port},
 		addressbook.Config{Endpoints: p.EtcdEndpoints, ClusterID: p.ClusterID, Weight: p.Weight})
@@ -59,7 +69,12 @@ func buildSystemWithOption(p core.NodeParm) (*NormalSystem, error) {
 		interceptors = append(interceptors, span.ClientInterceptor(p.Tracer.GetTracing().(opentracing.Tracer)))
 	}
 	sys := &NormalSystem{
-		actoridmap: make(map[string]core.IActor), nodeID: p.ID, trac: p.Tracer,
+		kinds:       kinds,
+		registering: make(map[string]bool),
+		resolvers:   make(map[core.ActorKind]core.Resolver),
+		services:    make(map[string]core.IActor),
+		actoridmap:  make(map[string]core.IActor),
+		nodeID:      p.ID, trac: p.Tracer,
 		client: grpc.BuildClientWithOption(grpc.ClientAppendUnaryInterceptors(interceptors...)),
 		loader: p.Loader, ps: pubsub.BuildWithOption(), addressbook: ab,
 	}
@@ -87,25 +102,43 @@ func (sys *NormalSystem) Register(ctx context.Context, builder core.IActorBuilde
 	if constructor == nil {
 		return nil, fmt.Errorf("system: actor %q has no constructor", ty)
 	}
-	sys.RLock()
-	_, exists := sys.actoridmap[id]
-	closed := sys.closed
-	sys.RUnlock()
-	if closed {
+	service := sys.kinds[ty] == core.ActorKindService
+	if !service {
+		if !exactID(id) {
+			return nil, errors.New("system: virtual actor requires an exact ID")
+		}
+		if builder.GetGlobalQuantityLimit() > 0 || builder.GetNodeUnique() {
+			return nil, errors.New("system: virtual actors do not support service registration limits")
+		}
+	}
+	// Reserve IDs locally even when no etcd transaction is involved.
+	sys.Lock()
+	if sys.closed {
+		sys.Unlock()
 		return nil, errors.New("system: node closed")
 	}
-	if exists {
+	if sys.actoridmap[id] != nil || sys.registering[id] {
+		sys.Unlock()
 		return nil, core.ErrActorRegisterRepeat
 	}
-	err := sys.addressbook.RegisterWithLimits(ctx, ty, id, builder.GetWeight(), builder.GetGlobalQuantityLimit(), builder.GetNodeUnique())
-	if err != nil {
-		return nil, err
+	sys.registering[id] = true
+	sys.Unlock()
+	defer func() {
+		sys.Lock()
+		delete(sys.registering, id)
+		sys.Unlock()
+	}()
+	if service {
+		err := sys.addressbook.RegisterWithLimits(ctx, ty, id, builder.GetWeight(), builder.GetGlobalQuantityLimit(), builder.GetNodeUnique())
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Roll back the reservation if the user constructor or Init panics
 	installed := false
 	defer func() {
-		if !installed {
+		if service && !installed {
 			if err := sys.addressbook.Unregister(context.Background(), id, 0); err != nil {
 				log.WarnF("system: rollback actor %s: %v", id, err)
 			}
@@ -120,12 +153,27 @@ func (sys *NormalSystem) Register(ctx context.Context, builder core.IActorBuilde
 		return nil, errors.New("system: node closed")
 	}
 	sys.actoridmap[id] = actor
+	if service {
+		sys.services[id] = actor
+	}
 	installed = true
 	sys.Unlock()
 	return actor, nil
 }
 
 func (sys *NormalSystem) Unregister(id, ty string) error {
+	if sys.kinds[ty] == core.ActorKindVirtual {
+		sys.Lock()
+		actor := sys.actoridmap[id]
+		if actor == nil || actor.Type() != ty {
+			sys.Unlock()
+			return fmt.Errorf("%w: %s on node %s", addressbook.ErrUnknownActor, id, sys.nodeID)
+		}
+		delete(sys.actoridmap, id)
+		sys.Unlock()
+		actor.Exit()
+		return nil
+	}
 	// Serialize removals without blocking local dispatch while waiting for etcd
 	sys.unregisterMu.Lock()
 	sys.RLock()
@@ -142,6 +190,7 @@ func (sys *NormalSystem) Unregister(id, ty string) error {
 	sys.Lock()
 	closed := sys.closed
 	delete(sys.actoridmap, id)
+	delete(sys.services, id)
 	sys.Unlock()
 	sys.unregisterMu.Unlock()
 	if !closed {
@@ -223,41 +272,6 @@ func (sys *NormalSystem) dispatch(id, ty, event string, mw *msg.Wrapper, wait bo
 		mw.Res = res.Msg
 	}
 	return nil
-}
-
-func (sys *NormalSystem) resolve(ctx context.Context, id, ty string) (core.IActor, core.AddressInfo, error) {
-	sys.RLock()
-	if sys.closed {
-		sys.RUnlock()
-		return nil, core.AddressInfo{}, errors.New("system: node closed")
-	}
-	var local core.IActor
-	switch id {
-	case def.SymbolLocalFirst:
-		for _, actor := range sys.actoridmap {
-			if actor.Type() == ty {
-				local = actor
-				break
-			}
-		}
-	case def.SymbolWildcard:
-	default:
-		local = sys.actoridmap[id]
-	}
-	sys.RUnlock()
-	if local != nil {
-		return local, core.AddressInfo{}, nil
-	}
-
-	if id == def.SymbolWildcard || id == def.SymbolLocalFirst {
-		info, err := sys.addressbook.GetWildcardActor(ctx, sys.nodeID, ty)
-		if err == nil && info.Node == sys.nodeID {
-			local, err = sys.FindActor(ctx, info.ActorId)
-		}
-		return local, info, err
-	}
-	info, err := sys.addressbook.GetByID(ctx, id)
-	return nil, info, err
 }
 
 func localCall(actorp core.IActor, mw *msg.Wrapper) error {
@@ -343,6 +357,7 @@ func (sys *NormalSystem) Exit(wait *sync.WaitGroup) {
 	sys.closed = true
 	actors := sys.actoridmap
 	sys.actoridmap = nil
+	sys.services = nil
 	sys.Unlock()
 
 	if err := sys.addressbook.Clear(context.Background()); err != nil {

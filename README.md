@@ -90,6 +90,46 @@ func (a *myActor) Init(ctx context.Context) {
 
 ---
 
+### Service Actor 与 Virtual Actor
+
+在创建节点前，给工厂中的 `core.ActorConstructor` 设置 `Kind`。节点启动时按 `Name` 读取类别，发送端和接收端应配置一致。未声明的类型按 Service 路由。`Dynamic` 仍由 Loader 用于控制启动时是否创建实例。
+
+| 类别 | 注册与注销 | 默认寻址 |
+| --- | --- | --- |
+| `core.ActorKindService`（零值） | etcd 索引、节点权重、数量限制 | 精确 ID 优先本地，未命中查 etcd，支持 `?` 和 `~` |
+| `core.ActorKindVirtual` | 只维护本地实例，不计入 etcd 节点权重 | 仅接受精确 ID，默认只查本机，缺失返回 `addressbook.ErrUnknownActor` |
+
+```go
+player := &core.ActorConstructor{
+    Name:        "player",
+    Kind:        core.ActorKindVirtual,
+    Dynamic:     true,
+    Constructor: newPlayer,
+}
+```
+
+Virtual 实例仍需在目标节点显式调用 `sys.Loader("player").WithID(id).Register(ctx)`。同一节点的所有类别共用 ID 空间，建议使用 `player-42` 等带类型前缀的 ID。Virtual 不支持 `NodeUnique` 和 `GlobalQuantityLimit`，目前也没有跨节点唯一性保证、自动激活或空闲回收。节点自身仍使用 etcd 注册。
+
+#### 运行时切换寻址策略
+
+在发送节点调用 `sys.SetResolver(kind, resolver)`。下面假设所有玩家实例都已经注册在 game-b 上。
+
+```go
+func routePlayers(ctx context.Context, req core.RouteRequest) (core.AddressInfo, error) {
+    // 实际业务可根据 req.ActorType 和 req.ActorID 查询路由表。
+    return core.AddressInfo{Node: "game-b", Ip: "10.0.0.12", Port: 8080}, nil
+}
+
+// 在节点初始化或路由配置变更时调用一次。
+func configureRouting(sys core.ISystem) error {
+    return sys.SetResolver(core.ActorKindVirtual, routePlayers)
+}
+```
+
+- 切换策略时再次调用同一个接口，传 `nil` 恢复该类别的默认策略。策略只影响当前节点后续的 `Call` 和 `Send`，不会迁移实例或改变注册方式。已经开始寻址的请求可继续使用原策略。
+- 自定义策略优先于本地命中，可并发执行。返回 `AddressInfo{Node: req.NodeID}` 表示投递到本机。远程目标需要节点 ID、IP 和端口。精确 ID 由框架补齐，Service 通配符必须返回具体的 `ActorId`。接收端只按指定 ID 和类型投递，不再转发。
+- 策略返回错误时直接向调用方返回，不回退到其他策略。自定义 `core.ISystem` 实现需要补充 `SetResolver` 方法。
+
 ### Call 与 Send
 
 | 方法 | 语义 | 是否阻塞调用方 | 是否有响应 |
@@ -117,7 +157,7 @@ func (a *myActor) Init(ctx context.Context) {
 [服务发现与测试指南](core/addressbook/README.md) 介绍了多节点配置、键结构、异常下线和迁移步骤。
 
 - 每个节点使用独立的 etcd 客户端。默认连接 `127.0.0.1:2379`，逻辑集群名为 `default`。需要互相发现的节点应连接同一个 etcd 集群并使用相同的 `ClusterID`。
-- 节点创建时注册并自动续租。Actor 的 ID 索引、类型索引和节点负载在同一事务中更新。退出时撤销本节点租约，进程异常退出后由 etcd 回收。
+- 节点创建时注册并自动续租。Service Actor 的 ID 索引、类型索引和节点负载在同一事务中更新。退出时撤销本节点租约，进程异常退出后由 etcd 回收。
 - 精确 ID 命中本地 Actor 时直接投递。跨节点调用通过 etcd 查地址，再经 gRPC 投递。跨机器部署请将示例中的两个回环地址分别换成可达的 etcd 地址和本机对外服务 IP。
 - 总权重为节点初始权重加已注册 Actor 权重之和。动态选址优先选择总权重低的节点，同权重时优先选择该类型实例较少的节点。
 - 服务发现不读写 Redis。使用 `Pub`、`Sub` 等 Redis Streams 功能时仍需配置 Redis。

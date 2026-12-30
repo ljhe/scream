@@ -100,6 +100,9 @@ func (s *listen) Routing(ctx context.Context, req *router.RouteReq) (*router.Rou
 	if err != nil {
 		return nil, err
 	}
+	if actor.Type() != req.Msg.Header.TargetActorType {
+		return nil, fmt.Errorf("system: target type mismatch for %q", actor.ID())
+	}
 	send := metadata.ValueFromIncomingContext(ctx, sendMetadata)
 	async := len(send) != 0 && send[0] == "1"
 	if async {

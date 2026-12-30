@@ -13,7 +13,20 @@ type CreateFunc func(IActorBuilder) IActor
 
 var ErrActorRegisterRepeat = errors.New("[system] register actor repeat")
 
+type RouteRequest struct {
+	NodeID    string // sending node
+	ActorID   string // exact ID or service routing symbol
+	ActorType string
+}
+
+// Resolver selects a destination for Call and Send. It must be safe for concurrent use.
+// For exact requests the runtime fills in ActorId. Wildcards require a concrete ActorId.
+type Resolver func(context.Context, RouteRequest) (AddressInfo, error)
+
 type ISystem interface {
+	// SetResolver replaces one kind's resolver on this node. Nil restores its default.
+	SetResolver(ActorKind, Resolver) error
+
 	Register(context.Context, IActorBuilder) (IActor, error)
 	Unregister(id, ty string) error
 

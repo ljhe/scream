@@ -1,6 +1,6 @@
 # Scream 服务发现与测试
 
-节点通过 etcd 注册自己和本地 Actor。调用方通过地址簿查询目标，再用 gRPC 传递消息。服务发现只需要 etcd。使用发布订阅的业务还要单独配置 Redis。
+节点通过 etcd 注册自己和本地 Service Actor。下文的 Actor 索引、权重和数量限制均适用于 Service Actor。Virtual Actor 只在本机注册，详见[类别与寻址策略](../../README.md#service-actor-与-virtual-actor)。服务发现只需要 etcd。使用发布订阅的业务还要单独配置 Redis。
 
 ## 接入一个节点
 
