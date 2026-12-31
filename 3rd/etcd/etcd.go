@@ -16,7 +16,7 @@ import (
 const (
 	defaultDialTimeout      = 3 * time.Second
 	defaultOperationTimeout = 5 * time.Second
-	defaultLeaseTTL         = 10
+	defaultLeaseTTL         = 5
 )
 
 var (

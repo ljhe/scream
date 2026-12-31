@@ -88,7 +88,3 @@ func (p *ActorLoaderBuilder) GetConstructor() core.CreateFunc {
 func (p *ActorLoaderBuilder) Register(ctx context.Context) (core.IActor, error) {
 	return p.ISystem.Register(ctx, p)
 }
-
-func (p *ActorLoaderBuilder) Picker(ctx context.Context) error {
-	return p.IActorLoader.Pick(ctx, p) // Note: This method is asynchronous
-}

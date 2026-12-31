@@ -12,6 +12,7 @@ import (
 	"github.com/ljhe/scream/3rd/log"
 	"github.com/ljhe/scream/core"
 	"github.com/ljhe/scream/core/addressbook"
+	"github.com/ljhe/scream/def"
 	"github.com/ljhe/scream/lib/grpc"
 	"github.com/ljhe/scream/lib/pubsub"
 	"github.com/ljhe/scream/lib/span"
@@ -27,7 +28,7 @@ type NormalSystem struct {
 	addressbook     *addressbook.AddressBook
 	actoridmap      map[string]core.IActor
 	services        map[string]core.IActor // keep local-first scans independent of virtual actor count
-	registering     map[string]bool
+	reservedIDs     map[string]bool        // IDs being initialized or retired on this node
 	kinds           map[string]core.ActorKind
 	virtualResolver core.Resolver
 	client          *grpc.Client
@@ -48,8 +49,8 @@ func buildSystemWithOption(p core.NodeParm) (*NormalSystem, error) {
 	if p.Loader == nil || p.Factory == nil {
 		return nil, errors.New("system: loader and factory are required")
 	}
-	if p.Ip == "" || p.Port < 0 || p.Port > 65535 {
-		return nil, fmt.Errorf("system: invalid service address %q port %d", p.Ip, p.Port)
+	if p.Ip == "" {
+		return nil, errors.New("system: service IP cannot be empty")
 	}
 	kinds := make(map[string]core.ActorKind)
 	for _, c := range p.Factory.GetActors() {
@@ -58,30 +59,40 @@ func buildSystemWithOption(p core.NodeParm) (*NormalSystem, error) {
 		}
 		kinds[c.Name] = c.Kind
 	}
-	ab, err := addressbook.Open(context.Background(),
-		core.AddressInfo{Node: p.ID, Ip: p.Ip, Port: p.Port},
-		addressbook.Config{Endpoints: p.EtcdEndpoints, ClusterID: p.ClusterID, Weight: p.Weight})
-	if err != nil {
-		return nil, err
-	}
 	var interceptors []realgrpc.UnaryClientInterceptor
 	if p.Tracer != nil && p.Tracer.GetTracing() != nil {
 		interceptors = append(interceptors, span.ClientInterceptor(p.Tracer.GetTracing().(opentracing.Tracer)))
 	}
 	sys := &NormalSystem{
 		kinds:       kinds,
-		registering: make(map[string]bool),
+		reservedIDs: make(map[string]bool),
 		services:    make(map[string]core.IActor),
 		actoridmap:  make(map[string]core.IActor),
-		nodeID:      p.ID, trac: p.Tracer,
-		client: grpc.BuildClientWithOption(grpc.ClientAppendUnaryInterceptors(interceptors...)),
-		loader: p.Loader, ps: pubsub.BuildWithOption(), addressbook: ab,
+		nodeID:      p.ID,
+		trac:        p.Tracer,
+		loader:      p.Loader,
 	}
+	// Bind before publishing the node so a port conflict cannot change hash routes
 	if p.Port != 0 {
-		sys.acceptor, err = NewAcceptor(sys, p.Port, p.Tracer)
+		acceptor, err := NewAcceptor(sys, p.Port, p.Tracer)
 		if err != nil {
-			return nil, errors.Join(err, ab.Clear(context.Background()))
+			return nil, err
 		}
+		sys.acceptor = acceptor
+	}
+	ab, err := addressbook.Open(context.Background(),
+		core.AddressInfo{Node: p.ID, Ip: p.Ip, Port: p.Port},
+		addressbook.Config{Endpoints: p.EtcdEndpoints, ClusterID: p.ClusterID, Weight: p.Weight})
+	if err != nil {
+		if sys.acceptor != nil {
+			sys.acceptor.Exit()
+		}
+		return nil, err
+	}
+	sys.addressbook = ab
+	sys.client = grpc.BuildClientWithOption(grpc.ClientAppendUnaryInterceptors(interceptors...))
+	sys.ps = pubsub.BuildWithOption()
+	if sys.acceptor != nil {
 		sys.acceptor.server.Run()
 	}
 	return sys, nil
@@ -101,31 +112,30 @@ func (sys *NormalSystem) Register(ctx context.Context, builder core.IActorBuilde
 	if constructor == nil {
 		return nil, fmt.Errorf("system: actor %q has no constructor", ty)
 	}
-	service := sys.kinds[ty] == core.ActorKindService
-	if !service {
-		if !exactID(id) {
-			return nil, errors.New("system: virtual actor requires an exact ID")
-		}
-		if builder.GetGlobalQuantityLimit() > 0 || builder.GetNodeUnique() {
-			return nil, errors.New("system: virtual actors do not support service registration limits")
-		}
+	if !def.IsExactActorID(id) {
+		return nil, errors.New("system: registration requires an exact actor ID")
 	}
-	// Reserve IDs locally even when no etcd transaction is involved.
+	service := sys.kinds[ty] == core.ActorKindService
+	if !service && (builder.GetGlobalQuantityLimit() > 0 || builder.GetNodeUnique()) {
+		return nil, errors.New("system: virtual actors do not support service registration limits")
+	}
+	// Reserve IDs locally even when no etcd transaction is involved
 	sys.Lock()
 	if sys.closed {
 		sys.Unlock()
 		return nil, errors.New("system: node closed")
 	}
-	if sys.actoridmap[id] != nil || sys.registering[id] {
+	if sys.actoridmap[id] != nil || sys.reservedIDs[id] {
 		sys.Unlock()
 		return nil, core.ErrActorRegisterRepeat
 	}
-	sys.registering[id] = true
+	sys.reservedIDs[id] = true
 	sys.Unlock()
+	installed := false
 	defer func() {
-		sys.Lock()
-		delete(sys.registering, id)
-		sys.Unlock()
+		if !installed {
+			sys.releaseID(id)
+		}
 	}()
 	if service {
 		err := sys.addressbook.RegisterWithLimits(ctx, ty, id, builder.GetWeight(), builder.GetGlobalQuantityLimit(), builder.GetNodeUnique())
@@ -135,7 +145,6 @@ func (sys *NormalSystem) Register(ctx context.Context, builder core.IActorBuilde
 	}
 
 	// Roll back the reservation if the user constructor or Init panics
-	installed := false
 	defer func() {
 		if service && !installed {
 			if err := sys.addressbook.Unregister(context.Background(), id, 0); err != nil {
@@ -155,43 +164,42 @@ func (sys *NormalSystem) Register(ctx context.Context, builder core.IActorBuilde
 	if service {
 		sys.services[id] = actor
 	}
+	delete(sys.reservedIDs, id)
 	installed = true
 	sys.Unlock()
 	return actor, nil
 }
 
+func (sys *NormalSystem) releaseID(id string) {
+	sys.Lock()
+	delete(sys.reservedIDs, id)
+	sys.Unlock()
+}
+
 func (sys *NormalSystem) Unregister(id, ty string) error {
-	if sys.kinds[ty] == core.ActorKindVirtual {
-		sys.Lock()
-		actor := sys.actoridmap[id]
-		if actor == nil || actor.Type() != ty {
-			sys.Unlock()
-			return fmt.Errorf("%w: %s on node %s", addressbook.ErrUnknownActor, id, sys.nodeID)
-		}
-		delete(sys.actoridmap, id)
+	sys.Lock()
+	actor := sys.actoridmap[id]
+	if actor == nil || actor.Type() != ty || sys.reservedIDs[id] {
 		sys.Unlock()
-		actor.Exit()
-		return nil
-	}
-	// Serialize removals without blocking local dispatch while waiting for etcd
-	sys.unregisterMu.Lock()
-	sys.RLock()
-	actor, ok := sys.actoridmap[id]
-	sys.RUnlock()
-	if !ok || actor.Type() != ty {
-		sys.unregisterMu.Unlock()
 		return fmt.Errorf("%w: %s on node %s", addressbook.ErrUnknownActor, id, sys.nodeID)
 	}
-	if err := sys.addressbook.Unregister(context.Background(), id, 0); err != nil {
+	// Keep the ID reserved until Exit completes without holding a lock across user code
+	sys.reservedIDs[id] = true
+	defer sys.releaseID(id)
+	if sys.kinds[ty] == core.ActorKindService {
+		sys.Unlock()
+		sys.unregisterMu.Lock()
+		err := sys.addressbook.Unregister(context.Background(), id, 0)
 		sys.unregisterMu.Unlock()
-		return err
+		if err != nil {
+			return err
+		}
+		sys.Lock()
+		delete(sys.services, id)
 	}
-	sys.Lock()
 	closed := sys.closed
 	delete(sys.actoridmap, id)
-	delete(sys.services, id)
 	sys.Unlock()
-	sys.unregisterMu.Unlock()
 	if !closed {
 		actor.Exit()
 	}
@@ -263,8 +271,11 @@ func (sys *NormalSystem) dispatch(id, ty, event string, mw *msg.Wrapper, wait bo
 		ctx = metadata.AppendToOutgoingContext(ctx, sendMetadata, "1")
 	}
 	res := &router.RouteRes{}
-	addr := net.JoinHostPort(info.Ip, strconv.Itoa(info.Port))
+	addr := net.JoinHostPort(info.Ip, strconv.Itoa(int(info.Port)))
 	if err := sys.client.CallWait(ctx, addr, "/router.Acceptor/routing", &router.RouteReq{Msg: mw.Req}, res); err != nil {
+		if errors.Is(err, errRemoteActorNotFound) {
+			return fmt.Errorf("%w: %q on node %q: %w", addressbook.ErrUnknownActor, info.ActorId, info.Node, err)
+		}
 		return err
 	}
 	if wait {
@@ -339,12 +350,11 @@ func (sys *NormalSystem) FindActor(ctx context.Context, id string) (core.IActor,
 	sys.RLock()
 	defer sys.RUnlock()
 
-	if _, ok := sys.actoridmap[id]; ok {
-		actorp := sys.actoridmap[id]
-		return actorp, nil
+	if actor, ok := sys.actoridmap[id]; ok {
+		return actor, nil
 	}
 
-	return nil, fmt.Errorf("system find actor %v err", id)
+	return nil, fmt.Errorf("%w: %q on node %q", addressbook.ErrUnknownActor, id, sys.nodeID)
 }
 
 func (sys *NormalSystem) Exit(wait *sync.WaitGroup) {

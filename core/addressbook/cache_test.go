@@ -5,11 +5,84 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/ljhe/scream/3rd/etcd"
 	"github.com/ljhe/scream/core"
+	"github.com/ljhe/scream/def"
 	"github.com/ljhe/scream/internal/etcdtest"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 )
+
+func TestResolveHash(t *testing.T) {
+	ab := &AddressBook{}
+	ctx := t.Context()
+	req := core.RouteRequest{ActorID: "player-42", ActorType: "player"}
+	idx := newAddressIndex()
+	put := func(id, ip string, port uint16) {
+		n := nodeRecord{AddressInfo: core.AddressInfo{Node: id, Ip: ip, Port: port}}
+		idx.apply(cacheChange{key: cacheKey{"nodes", id}, node: &n})
+	}
+	put("local", "127.0.0.1", 0)
+	put("missing-ip", "", 8000)
+	ab.cache.replace(idx, 1)
+	_, err := ab.ResolveHash(ctx, req)
+	require.ErrorIs(t, err, ErrNoRoutableNode)
+
+	idx = newAddressIndex()
+	put("c", "127.0.0.1", 8003)
+	put("a", "127.0.0.1", 8001)
+	put("b", "127.0.0.1", 8002)
+	put("b", "127.0.0.1", 8004)
+	require.Equal(t, []string{"a", "b", "c"}, idx.routable)
+	ab.cache.replace(idx, 2)
+	info, err := ab.ResolveHash(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, idx.routable[xxhash.Sum64String(req.ActorID)%3], info.Node)
+	require.Equal(t, req.ActorID, info.ActorId)
+	require.Equal(t, req.ActorType, info.ActorTy)
+	for _, id := range []string{"", "  ", def.SymbolWildcard, def.SymbolLocalFirst, def.SymbolGroup, def.SymbolAll} {
+		_, err := ab.ResolveHash(ctx, core.RouteRequest{ActorID: id, ActorType: "player"})
+		require.Error(t, err, "invalid ID %q", id)
+	}
+	ab.cache.applyBatch([]cacheChange{
+		{key: cacheKey{"nodes", "a"}, revision: 3},
+		{key: cacheKey{"nodes", "c"}, revision: 3, node: &nodeRecord{}},
+	})
+	info, err = ab.ResolveHash(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "b", info.Node)
+	require.Equal(t, uint16(8004), info.Port)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = ab.ResolveHash(canceled, req)
+	require.ErrorIs(t, err, context.Canceled)
+	ab.cache.close()
+	_, err = ab.ResolveHash(ctx, req)
+	require.ErrorIs(t, err, etcd.ErrClosed)
+}
+
+func TestHashNodePortUpdates(t *testing.T) {
+	ab := &AddressBook{prefix: "/scream/test/"}
+	ab.cache.replace(newAddressIndex(), 1)
+	req := core.RouteRequest{ActorID: "player-1", ActorType: "player"}
+	for i, port := range []int{65535, 65536, 8080, -1, 8081, 0} {
+		value, err := json.Marshal(map[string]any{"node": "a", "ip": "127.0.0.1", "port": port})
+		require.NoError(t, err)
+		change, ok := ab.decodeChange(&mvccpb.KeyValue{
+			Key: []byte(ab.prefix + "nodes/a"), Value: value, ModRevision: int64(i + 2),
+		}, false)
+		require.True(t, ok)
+		ab.cache.applyBatch([]cacheChange{change})
+		got, err := ab.ResolveHash(t.Context(), req)
+		if port <= 0 || port > 65535 {
+			require.ErrorIs(t, err, ErrNoRoutableNode)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, port, int(got.Port))
+	}
+}
 
 func TestAddressBookCachedLookups(t *testing.T) {
 	endpoint := etcdtest.Start(t)
@@ -50,6 +123,9 @@ func TestAddressBookCachedLookups(t *testing.T) {
 	light, err := ab.GetLowWeightNodeForActor(ctx, "chat/v1")
 	require.NoError(t, err)
 	require.Equal(t, "reader", light.Node)
+	target, err := ab.ResolveHash(ctx, core.RouteRequest{ActorID: "player-1", ActorType: "player"})
+	require.NoError(t, err)
+	require.Equal(t, owner.NodeID, target.Node)
 	_, err = ab.GetByID(ctx, "missing")
 	require.ErrorIs(t, err, ErrUnknownActor)
 	_, err = ab.GetWildcardActor(ctx, "reader", "missing")

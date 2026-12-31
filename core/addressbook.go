@@ -8,23 +8,25 @@ type AddressInfo struct {
 	Node    string `json:"node"`
 	Service string `json:"service"`
 	Ip      string `json:"ip"`
-	Port    int    `json:"port"`
+	Port    uint16 `json:"port"`
 }
 
 type NodeInfo struct {
 	NodeID string
 	Ip     string
-	Port   int
+	Port   uint16
 	Weight int
 }
 
 type IAddressBook interface {
-	//
 	Register(context.Context, string, string, int) error
 	Unregister(context.Context, string, int) error
 
 	GetByID(context.Context, string) (AddressInfo, error)
 	GetByType(context.Context, string) ([]AddressInfo, error)
+
+	// ResolveHash selects a node for a Virtual Actor by hashing its exact ID
+	ResolveHash(context.Context, RouteRequest) (AddressInfo, error)
 
 	GetLowWeightNodeForActor(ctx context.Context, actorType string) (AddressInfo, error)
 	GetActorTypeCount(ctx context.Context, actorType string) (int64, error)

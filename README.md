@@ -100,7 +100,7 @@ func (a *myActor) Init(ctx context.Context) {
 | `core.ActorKindVirtual` | 只维护本地实例，不计入 etcd 节点权重 | 仅接受精确 ID。默认只查本机，缺失返回 `addressbook.ErrUnknownActor`。跨节点寻址使用 `SetVirtualResolver` |
 
 ```go
-player := &core.ActorConstructor{
+playerType := &core.ActorConstructor{
     Name:        "player",
     Kind:        core.ActorKindVirtual,
     Dynamic:     true,
@@ -108,7 +108,24 @@ player := &core.ActorConstructor{
 }
 ```
 
-Virtual 实例仍需在目标节点显式调用 `sys.Loader("player").WithID(id).Register(ctx)`。同一节点的所有类别共用 ID 空间，建议使用 `player-42` 等带类型前缀的 ID。Virtual 不支持 `NodeUnique` 和 `GlobalQuantityLimit`，目前也没有跨节点唯一性保证、自动激活或空闲回收。节点自身仍使用 etcd 注册。
+#### 创建与注册
+
+节点启动时，`n.Init()` 调用 `Loader.AssignToNode`。示例 Loader 会跳过 `Dynamic: true` 的类型。运行期间，两类 Actor 都可以在目标节点显式注册。
+
+```go
+// 在负责 player-42 的节点上执行
+player, err := sys.Loader("player").WithID("player-42").Register(ctx)
+if err != nil {
+    return err
+}
+log.InfoF("registered player %s", player.ID())
+```
+
+`Register` 在当前节点同步创建实例并保留指定 ID。原先调用 `Picker()` 的业务需要先确定目标节点，再在该节点上调用 `Register`。仅替换方法名会把实例注册到调用方所在节点。
+
+同一节点的所有类别共用 ID 空间，建议使用 `player-42` 等带类型前缀的 ID。空白 ID 和路由符号 `?`、`~`、`#`、`*` 不能用于注册。注销时，旧实例的 `Exit` 返回前，在本机注册同一 ID 会得到 `core.ErrActorRegisterRepeat`。
+
+Virtual 不支持 `NodeUnique` 和 `GlobalQuantityLimit`，目前也没有跨节点唯一性保证、自动激活或空闲回收。节点自身仍使用 etcd 注册。
 
 #### 配置 Virtual Actor 寻址
 
@@ -130,12 +147,29 @@ func configureRouting(sys core.ISystem) error {
 - 自定义策略优先于本地命中，可并发执行。返回 `core.AddressInfo{Node: req.NodeID}` 表示投递到本机。远程目标需要节点 ID、IP 和端口。框架会补齐原请求的 Actor ID，接收端只按指定 ID 和类型投递。
 - 策略返回错误时直接向调用方返回，不回退到本地或 etcd。自行实现 `core.ISystem` 时需要提供 `SetVirtualResolver(core.Resolver) error`。
 
+#### Virtual Actor 普通哈希寻址
+
+在每个发送节点上启用内置策略，业务层继续使用原有的 `Call` 和 `Send`。
+
+```go
+sys := n.System()
+if err := sys.SetVirtualResolver(sys.AddressBook().ResolveHash); err != nil {
+    return err
+}
+```
+
+地址簿按 NodeID 字典序维护候选列表。候选包括同一集群中 IP 非空、gRPC 端口非零的所有节点，不区分节点角色或负载。列表随快照和 Watch 更新。每次寻址只在本机计算 `xxhash.Sum64String(ActorID) % 节点数`，没有候选时返回 `addressbook.ErrNoRoutableNode`。所有候选节点都应能运行该类型的 Virtual Actor。
+
+创建实例前可用 `sys.AddressBook().ResolveHash(ctx, core.RouteRequest{ActorID: id, ActorType: ty})` 获取目标节点，在该节点显式注册。策略只决定投递目标，不会创建或迁移 Actor。节点增减时大量 ID 可能重新映射，Watch 同步期间各节点的结果也可能不同。
+
+如果目标节点上没有指定 ID 的实例，本地和跨节点的 `Call`、`Send` 都可以用 `errors.Is(err, addressbook.ErrUnknownActor)` 判断。这个错误只说明当前目标没有该实例，其他节点上仍可能有旧实例。
+
 ### Call 与 Send
 
 | 方法 | 语义 | 是否阻塞调用方 | 是否有响应 |
 |------|------|----------------|------------|
 | **Call** | 同步 RPC | 是（等待处理完成或超时，默认 5s） | 有，写入 `msg.Wrapper` |
-| **Send** | 异步 fire-and-forget | 否（消息入队即返回） | 无 |
+| **Send** | 异步投递 | 等待入队确认，跨节点时包含 gRPC 往返，不等业务处理完成 | 无业务响应 |
 
 **Send 适用场景**：触发耗时操作、发送通知、不关心返回结果。
 
@@ -161,14 +195,8 @@ func configureRouting(sys core.ISystem) error {
 - 每个 AddressBook 启动时从 etcd 获取一次节点和 Service Actor 快照，之后用 Watch 同步变更。按 ID、类型、数量、通配符和负载查询都读本地缓存，未命中也不会逐次访问 etcd。
 - 本节点注册或注销成功后可立即查到结果，其他节点会有短暂的同步延迟。连接中断时缓存可能保留已下线的地址，恢复流程见[地址簿本地缓存](core/addressbook/README.md#本地缓存与一致性)。
 - Service Actor 的精确 ID 命中本地时直接投递。跨节点调用通过 AddressBook 获取地址，再经 gRPC 投递。跨机器部署请将示例中的两个回环地址分别换成可达的 etcd 地址和本机对外服务 IP。
-- 总权重为节点初始权重加已注册 Service Actor 权重之和。动态选址优先选择总权重低的节点，同权重时优先选择该类型实例较少的节点。
+- `GetLowWeightNodeForActor` 只返回候选节点。总权重为节点初始权重加已注册 Service Actor 权重之和。优先选择总权重低的节点，同权重时优先选择该类型实例较少的节点。
 - 服务发现不读写 Redis。使用 `Pub`、`Sub` 等 Redis Streams 功能时仍需配置 Redis。
-
-动态 Actor 创建流程：
-
-```
-Picker() → MockDynamicPicker → 选低权重节点 → MockDynamicRegister → Register
-```
 
 ---
 
@@ -279,7 +307,7 @@ log.InfoF("node %s listen %s", nodeID, addr)
 
 1. **Actor 模型**：业务逻辑封装为 Actor，消息驱动、串行处理
 2. **分布式路由**：通过 etcd 地址簿和 gRPC 实现跨节点 Call/Send
-3. **动态负载均衡**：按节点权重动态分配 Actor 实例
+3. **节点选址**：支持按负载查询 Service 候选节点，Virtual Actor 可配置独立的寻址策略
 4. **可观测性**：集成 Jaeger 链路追踪
 5. **同玩家串行、多玩家并行**：单个 Actor 消息队列保证串行；不同 Actor 并行
 
@@ -292,8 +320,8 @@ log.InfoF("node %s listen %s", nodeID, addr)
 | `call_test.go` | 同步 Call、链式调用、TCC |
 | `send_test.go` | Send 异步语义（不阻塞调用方） |
 | `core/addressbook/addressbook_test.go` | 节点租约、索引一致性、注册上限、权重和集群隔离 |
-| `tests/addressbook_test.go` | 跨节点 Call/Send、动态 Picker、启动失败回滚和退出清理 |
-| `tests/resolver_test.go` | Virtual Actor 本地与远程寻址、策略重置、Service Actor 寻址隔离 |
+| `tests/addressbook_test.go` | 跨节点 Call/Send、低负载查询与显式注册、启动失败回滚和退出清理 |
+| `tests/resolver_test.go` | 哈希寻址、远端实例缺失、节点变更、策略隔离、注销期间同 ID 注册 |
 | `pubsub_test.go` | 发布订阅 |
 | `timer_test.go` | Actor 定时器 |
 | `reenter_test.go` | 重入异步调用 |

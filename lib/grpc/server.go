@@ -60,7 +60,7 @@ func BuildServerWithOption(opts ...ServerOption) *Server {
 func (s *Server) Init() error {
 	rpcListen, err := net.Listen("tcp", s.parm.ListenAddr)
 	if err != nil {
-		return fmt.Errorf("%v [GRPC] server check error %v [%v]", "", "tcp", s.parm.ListenAddr)
+		return fmt.Errorf("grpc: listen on %s: %w", s.parm.ListenAddr, err)
 	}
 
 	s.listen = rpcListen
@@ -96,6 +96,10 @@ func (s *Server) Close() {
 		s.rpc.GracefulStop()
 	} else {
 		s.rpc.Stop()
+	}
+	// Serve may not have taken ownership of the listener if startup failed after Init
+	if s.listen != nil {
+		_ = s.listen.Close()
 	}
 
 	log.InfoF("grpc %v close succ", s.parm.ListenAddr)

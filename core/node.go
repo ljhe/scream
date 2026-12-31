@@ -21,7 +21,7 @@ type NodeParm struct {
 	EtcdEndpoints []string
 	Weight        int
 	Ip            string
-	Port          int
+	Port          uint16 // zero disables the gRPC listener
 	Tracer        tracer.ITracer
 	Loader        IActorLoader
 	Factory       IActorFactory
@@ -43,7 +43,7 @@ func NodeWithClusterID(id string) NodeOption {
 	}
 }
 
-func NodeWithServiceInfo(ip string, port int) NodeOption {
+func NodeWithServiceInfo(ip string, port uint16) NodeOption {
 	return func(p *NodeParm) {
 		p.Ip = ip
 		p.Port = port
@@ -80,7 +80,7 @@ func NodeWithIP(ip string) NodeOption {
 	}
 }
 
-func NodeWithPort(port int) NodeOption {
+func NodeWithPort(port uint16) NodeOption {
 	return func(np *NodeParm) {
 		np.Port = port
 	}

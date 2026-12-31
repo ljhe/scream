@@ -4,20 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/ljhe/scream/core"
 	"github.com/ljhe/scream/core/addressbook"
 	"github.com/ljhe/scream/def"
 )
-
-func exactID(id string) bool {
-	switch id {
-	case def.SymbolWildcard, def.SymbolLocalFirst, def.SymbolGroup, def.SymbolAll:
-		return false
-	}
-	return strings.TrimSpace(id) != ""
-}
 
 func (sys *NormalSystem) SetVirtualResolver(resolver core.Resolver) error {
 	sys.Lock()
@@ -31,7 +22,7 @@ func (sys *NormalSystem) SetVirtualResolver(resolver core.Resolver) error {
 
 func (sys *NormalSystem) resolve(ctx context.Context, id, ty string) (core.IActor, core.AddressInfo, error) {
 	virtual := sys.kinds[ty] == core.ActorKindVirtual
-	if virtual && !exactID(id) {
+	if virtual && !def.IsExactActorID(id) {
 		return nil, core.AddressInfo{}, errors.New("system: virtual actor requires an exact ID")
 	}
 	sys.RLock()
@@ -79,13 +70,13 @@ func (sys *NormalSystem) resolve(ctx context.Context, id, ty string) (core.IActo
 	if err != nil {
 		return nil, core.AddressInfo{}, err
 	}
-	if exactID(id) {
+	if def.IsExactActorID(id) {
 		if info.ActorId != "" && info.ActorId != id {
 			return nil, core.AddressInfo{}, fmt.Errorf("system: route changed actor ID %q", id)
 		}
 		info.ActorId = id
 	}
-	if info.Node == "" || !exactID(info.ActorId) || (info.ActorTy != "" && info.ActorTy != ty) {
+	if info.Node == "" || !def.IsExactActorID(info.ActorId) || (info.ActorTy != "" && info.ActorTy != ty) {
 		return nil, core.AddressInfo{}, fmt.Errorf("system: invalid route for %q type %q", id, ty)
 	}
 	if info.Node == sys.nodeID {
@@ -95,7 +86,7 @@ func (sys *NormalSystem) resolve(ctx context.Context, id, ty string) (core.IActo
 		}
 		return local, info, nil
 	}
-	if info.Ip == "" || info.Port < 0 || info.Port > 65535 {
+	if info.Ip == "" {
 		return nil, core.AddressInfo{}, fmt.Errorf("system: invalid remote address for %q", info.Node)
 	}
 	return nil, info, nil

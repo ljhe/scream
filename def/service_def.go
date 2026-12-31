@@ -18,7 +18,7 @@ type Node struct {
 	Name string
 
 	Address string
-	Port    int
+	Port    uint16
 
 	Metadata map[string]interface{}
 }

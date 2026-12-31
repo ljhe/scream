@@ -2,13 +2,39 @@ package addressbook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/ljhe/scream/core"
+	"github.com/ljhe/scream/def"
 )
+
+var ErrNoRoutableNode = errors.New("addressbook: no node with a gRPC address")
+
+// ResolveHash maps an exact Virtual Actor ID to a node in the current snapshot
+func (ab *AddressBook) ResolveHash(ctx context.Context, req core.RouteRequest) (core.AddressInfo, error) {
+	if !def.IsExactActorID(req.ActorID) {
+		return core.AddressInfo{}, errors.New("addressbook: hash routing requires an exact actor ID")
+	}
+	hash := xxhash.Sum64String(req.ActorID)
+	c := &ab.cache
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.check(ctx); err != nil {
+		return core.AddressInfo{}, err
+	}
+	if len(c.routable) == 0 {
+		return core.AddressInfo{}, ErrNoRoutableNode
+	}
+	id := c.routable[hash%uint64(len(c.routable))]
+	info := c.nodes[id].AddressInfo
+	info.ActorId, info.ActorTy = req.ActorID, req.ActorType
+	return info, nil
+}
 
 func (ab *AddressBook) GetByID(ctx context.Context, id string) (core.AddressInfo, error) {
 	c := &ab.cache

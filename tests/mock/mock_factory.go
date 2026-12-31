@@ -15,26 +15,6 @@ func BuildActorFactory() *MockActorFactory {
 		Constructors: make(map[string]*core.ActorConstructor),
 	}
 
-	factory.Constructors["MockDynamicPicker"] = &core.ActorConstructor{
-		ID:                  "MockDynamicPicker",
-		Name:                "MockDynamicPicker",
-		Weight:              100,
-		Constructor:         NewDynamicPickerActor,
-		NodeUnique:          true,
-		GlobalQuantityLimit: 10,
-		Options:             make(map[string]string),
-	}
-
-	factory.Constructors["MockDynamicRegister"] = &core.ActorConstructor{
-		ID:                  "MockDynamicRegister",
-		Name:                "MockDynamicRegister",
-		Weight:              100,
-		Constructor:         NewDynamicRegisterActor,
-		NodeUnique:          true,
-		GlobalQuantityLimit: 0,
-		Options:             make(map[string]string),
-	}
-
 	factory.Constructors["MockActorControl"] = &core.ActorConstructor{
 		ID:                  "MockActorControl",
 		Name:                "MockActorControl",

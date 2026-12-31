@@ -2,6 +2,7 @@ package addressbook
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/ljhe/scream/3rd/etcd"
@@ -10,9 +11,10 @@ import (
 
 // The type index is derived from actor records so a deletion only needs the ID
 type addressIndex struct {
-	nodes  map[string]nodeRecord
-	actors map[string]core.AddressInfo
-	byType map[string]map[string]struct{}
+	nodes    map[string]nodeRecord
+	routable []string // node IDs in lexical order independent of Watch arrival order
+	actors   map[string]core.AddressInfo
+	byType   map[string]map[string]struct{}
 }
 
 func newAddressIndex() addressIndex {
@@ -39,6 +41,17 @@ type cacheChange struct {
 func (idx *addressIndex) apply(change cacheChange) {
 	id := change.key.id
 	if change.key.kind == "nodes" {
+		old, exists := idx.nodes[id]
+		wasRoutable := exists && old.Ip != "" && old.Port != 0
+		routable := change.node != nil && change.node.Ip != "" && change.node.Port != 0
+		if wasRoutable != routable {
+			i, _ := slices.BinarySearch(idx.routable, id)
+			if routable {
+				idx.routable = slices.Insert(idx.routable, i, id)
+			} else {
+				idx.routable = slices.Delete(idx.routable, i, i+1)
+			}
+		}
 		if change.node == nil {
 			delete(idx.nodes, id)
 		} else {

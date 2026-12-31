@@ -77,7 +77,7 @@ log.ErrorF("load config failed: %v", err)
 ```go
 type NodeInfo struct {
     ID   string
-    Port int
+    Port uint16
 }
 
 info := NodeInfo{ID: "node-1", Port: 8080}

@@ -3,12 +3,15 @@ package tests
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/ljhe/scream/core"
+	"github.com/ljhe/scream/core/actor"
 	"github.com/ljhe/scream/core/addressbook"
 	"github.com/ljhe/scream/def"
 	"github.com/ljhe/scream/internal/etcdtest"
@@ -17,13 +20,112 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestHashVirtualResolver(t *testing.T) {
+	ctx := t.Context()
+	endpoint := etcdtest.Start(t)
+	f := mock.BuildActorFactory()
+	f.Get("mockc").Kind = core.ActorKindVirtual
+	start := func(id string) core.INode {
+		n := newClusterNode(t, endpoint, core.NodeWithID(id),
+			core.NodeWithServiceInfo("127.0.0.1", freePort(t)),
+			core.NodeWithLoader(mock.BuildDefaultActorLoader(f)), core.NodeWithFactory(f))
+		require.NoError(t, n.System().SetVirtualResolver(n.System().AddressBook().ResolveHash))
+		return n
+	}
+	b := start("b")
+	a := start("a")
+	// Find a key for the first slot so b must observe a joining before the call.
+	req := core.RouteRequest{ActorType: "mockc"}
+	for i := 0; ; i++ {
+		req.ActorID = "player-" + strconv.Itoa(i)
+		if xxhash.Sum64String(req.ActorID)%2 == 0 {
+			break
+		}
+	}
+	owner, err := a.System().AddressBook().ResolveHash(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "a", owner.Node)
+	require.Eventually(t, func() bool {
+		got, err := b.System().AddressBook().ResolveHash(ctx, req)
+		return err == nil && got == owner
+	}, 5*time.Second, 10*time.Millisecond)
+	for _, n := range []core.INode{a, b} {
+		sys := n.System()
+		require.ErrorIs(t, sys.Call(req.ActorID, req.ActorType, "ping", msg.NewBuilder(ctx).Build()), addressbook.ErrUnknownActor)
+		require.ErrorIs(t, sys.Send(req.ActorID, req.ActorType, "ping", msg.NewBuilder(ctx).Build()), addressbook.ErrUnknownActor)
+	}
+	_, err = a.System().Loader(req.ActorType).WithID(req.ActorID).Register(ctx)
+	require.NoError(t, err)
+	for _, n := range []core.INode{a, b} {
+		m := msg.NewBuilder(ctx).Build()
+		require.NoError(t, n.System().Call(req.ActorID, req.ActorType, "ping", m))
+		require.Equal(t, "pong", msg.GetResCustomField[string](m, "pong"))
+		require.NoError(t, n.System().Send(req.ActorID, req.ActorType, "ping", msg.NewBuilder(ctx).Build()))
+	}
+	stopNode(a)
+	require.Eventually(t, func() bool {
+		got, err := b.System().AddressBook().ResolveHash(ctx, req)
+		return err == nil && got.Node == "b"
+	}, 5*time.Second, 10*time.Millisecond)
+	require.ErrorIs(t, b.System().Call(req.ActorID, req.ActorType, "ping", msg.NewBuilder(ctx).Build()), addressbook.ErrUnknownActor)
+}
+
+type pausedExitActor struct {
+	core.IActor
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (a *pausedExitActor) Exit() {
+	close(a.started)
+	<-a.resume
+	a.IActor.Exit()
+}
+
+func TestRegisterWhileExiting(t *testing.T) {
+	f := mock.BuildActorFactory()
+	f.Get("mockc").Kind = core.ActorKindVirtual
+	sys := newTestNode(t, core.NodeWithID("local"), core.NodeWithFactory(f),
+		core.NodeWithLoader(mock.BuildDefaultActorLoader(f))).System()
+	for _, ty := range []string{"mockb", "mockc"} {
+		t.Run(ty, func(t *testing.T) {
+			id := "same-" + ty
+			first := sys.Loader(ty).WithID(id).(*actor.ActorLoaderBuilder)
+			create := first.GetConstructor()
+			started, resume := make(chan struct{}), make(chan struct{})
+			// Pause only the original instance so failure cleanup can still finish
+			first.Constructor = func(b core.IActorBuilder) core.IActor {
+				return &pausedExitActor{IActor: create(b), started: started, resume: resume}
+			}
+			_, err := first.Register(t.Context())
+			require.NoError(t, err)
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			done := make(chan error, 1)
+			go func() { done <- sys.Unregister(id, ty) }()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Exit did not start")
+			}
+			builder := sys.Loader(ty).WithID(id)
+			_, err = builder.Register(t.Context())
+			release()
+			require.NoError(t, <-done)
+			require.ErrorIs(t, err, core.ErrActorRegisterRepeat)
+			_, err = builder.Register(t.Context())
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestActorResolvers(t *testing.T) {
 	endpoint := etcdtest.Start(t)
 	ctx := t.Context()
 	f := mock.BuildActorFactory()
 	f.Get("mockc").Kind = core.ActorKindVirtual
 	f.Get("mockb").Kind = core.ActorKindVirtual
-	start := func(id string, port int) core.ISystem {
+	start := func(id string, port uint16) core.ISystem {
 		n := newClusterNode(t, endpoint, core.NodeWithID(id),
 			core.NodeWithServiceInfo("127.0.0.1", port),
 			core.NodeWithLoader(mock.BuildDefaultActorLoader(f)), core.NodeWithFactory(f))
@@ -35,6 +137,9 @@ func TestActorResolvers(t *testing.T) {
 	const id = "player-42"
 	_, err := b.Loader("mockc").WithID(id).Register(ctx)
 	require.NoError(t, err)
+	// Check the owner immediately so Watch delay cannot hide an accidental service registration
+	_, err = b.AddressBook().GetByID(ctx, id)
+	require.ErrorIs(t, err, addressbook.ErrUnknownActor)
 	_, err = a.AddressBook().GetByID(ctx, id)
 	require.ErrorIs(t, err, addressbook.ErrUnknownActor)
 	count, err := a.AddressBook().GetActorTypeCount(ctx, "mockc")

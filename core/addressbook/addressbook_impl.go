@@ -11,6 +11,7 @@ import (
 
 	"github.com/ljhe/scream/3rd/etcd"
 	"github.com/ljhe/scream/core"
+	"github.com/ljhe/scream/def"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -36,7 +37,7 @@ type Config struct {
 type AddressBook struct {
 	NodeID string
 	Ip     string
-	Port   int
+	Port   uint16
 
 	sd      *etcd.ServiceDiscovery
 	lease   clientv3.LeaseID
@@ -119,8 +120,8 @@ func (ab *AddressBook) Register(ctx context.Context, ty, id string, weight int) 
 }
 
 func (ab *AddressBook) RegisterWithLimits(ctx context.Context, ty, id string, weight, limit int, unique bool) error {
-	if strings.TrimSpace(ty) == "" || strings.TrimSpace(id) == "" {
-		return errors.New("addressbook: actor ID and type must not be empty")
+	if strings.TrimSpace(ty) == "" || !def.IsExactActorID(id) {
+		return errors.New("addressbook: registration requires an exact actor ID and a nonempty type")
 	}
 	record := actorRecord{
 		AddressInfo: core.AddressInfo{Node: ab.NodeID, Ip: ab.Ip, Port: ab.Port, ActorId: id, ActorTy: ty},

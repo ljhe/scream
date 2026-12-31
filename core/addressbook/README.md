@@ -35,17 +35,19 @@ func run(loader core.IActorLoader, factory core.IActorFactory) error {
 | `NodeWithID` | 必填 | 同一逻辑集群中每个在线节点使用不同 ID |
 | `NodeWithEtcdEndpoints` | `127.0.0.1:2379` | 同一个 etcd 集群的一个或多个客户端地址，每个地址单独传入 |
 | `NodeWithClusterID` | `default` | 逻辑集群的键前缀，同时隔离节点、Actor、权重和注册上限 |
-| `NodeWithServiceInfo` | `127.0.0.1:0` | 注册给其他节点的 IP 和 gRPC 端口。端口为 0 时不启动监听 |
+| `NodeWithServiceInfo` | `127.0.0.1:0` | 注册给其他节点的 IP 和 gRPC 端口（`uint16`）。端口为 0 时不启动监听 |
 | `NodeWithWeight` | `0` | 节点的初始负载，值越大越不容易被选中 |
+
+`NodeWithPort` 和 `NodeWithServiceInfo` 都接收 `uint16` 端口。已有的 `int` 变量请先校验范围为 0 到 65535，再转换为 `uint16`，避免越界值被截断。
 
 同一 etcd 集群的不同成员可以互相同步。各节点的地址列表可以不同，但必须指向同一个 etcd 集群。游戏一区和二区如果需要相互发现，应配置相同的 `ClusterID` 并确保节点和 Actor ID 不冲突。若要隔离两个区，则分别设置不同的 `ClusterID`。这个名称只划分键空间。
 
-在同一台机器上测试时可以使用 `127.0.0.1` 和不同的 gRPC 端口。跨机器部署时，etcd 地址要能从各节点访问，注册的 gRPC 地址也要能被调用方访问。端口为 0 的节点仍会注册，远程调用它的 Actor 会返回缺少监听端口的错误。参与跨节点动态选址时请为每个候选节点开启监听。
+在同一台机器上测试时可以使用 `127.0.0.1` 和不同的 gRPC 端口。跨机器部署时，etcd 地址要能从各节点访问，注册的 gRPC 地址也要能被调用方访问。端口为 0 的节点仍会注册并参与低负载查询，但不能接收远程调用。Virtual Actor 的 `ResolveHash` 会排除这些节点。
 
 ## 注册、寻址与退出
 
-1. `node.NewProcess` 使用 [3rd/etcd](../../3rd/etcd/README.md) 创建独立客户端并注册节点。没有 Actor 的节点也能参与选址。端口监听失败会撤销刚注册的节点。兼容入口 `BuildProcessWithOption` 在创建失败时会 panic。
-2. `n.Init()` 让业务 Loader 分配静态 Actor。动态 Actor 通过 `n.System().Loader(ty).WithID(id).Register(ctx)` 注册。所有节点应使用一致的类型限制配置。
+1. `node.NewProcess` 在端口非零时先绑定 gRPC 端口，再通过 [3rd/etcd](../../3rd/etcd/README.md) 注册节点。端口被占用时不会发布节点。注册失败时会释放端口。节点进入地址簿时，业务 Actor 可能尚未完成初始化。兼容入口 `BuildProcessWithOption` 在创建失败时会 panic。
+2. `n.Init()` 让业务 Loader 分配静态 Actor。运行时通过 `n.System().Loader(ty).WithID(id).Register(ctx)` 在节点 n 上显式注册。所有节点应使用一致的类型限制配置。
 3. 注册事务校验节点租约、Actor ID、节点内唯一性和全局数量上限。并发更新发生冲突时重新读取记录。注销使用已存储的权重回退负载，不能注销其他节点的 Actor。
 4. `Call` 和 `Send` 按 ID 命中本地时直接投递。`~` 先按类型查本地，未命中时与 `?` 一样读取类型索引和节点权重。通配符优先本节点，否则从权重最低的候选节点上选一个 Actor。远端只接收已选定的 ID。远程 `Send` 等待入队确认，不等待业务处理完成。
 5. `GetLowWeightNodeForActor` 为新 Actor 选址。总负载等于初始权重加上当前 Actor 权重之和。负载相同的节点优先选择该类型实例更少的节点。选址只是查询，实际注册时还要检查数量上限。
@@ -61,6 +63,7 @@ func run(loader core.IActorLoader, factory core.IActorFactory) error {
 | `GetByType` / `GetActorTypeCount` | 通过类型索引返回地址列表的副本或实例数，类型不存在时返回空列表或 0 |
 | `GetWildcardActor` | 查看同类型的服务，优先本节点，其次选择负载最低的节点，同等条件下随机选一个实例 |
 | `GetLowWeightNodeForActor` | 比较节点总权重，同权重时比较指定类型的实例数 |
+| `ResolveHash` | 按 Virtual Actor ID 的哈希值对有监听地址的节点数取模，节点按 ID 排序。仅计算目标地址，不创建实例 |
 
 这些查询命中和未命中时都只读内存。注册和注销仍由 etcd 事务校验所有权、租约、ID 冲突及数量限制。不要用缓存中的数量判断是否一定能注册成功。
 
@@ -91,7 +94,7 @@ etcdctl --endpoints=10.0.0.11:2379 watch /scream/game/ --prefix
 ## 故障与迁移
 
 - 节点突然宕机后，地址簿在收到删除事件前仍可能选中旧地址。详见 [etcd 故障处理待讨论事项](../../3rd/etcd/README.md#节点宕机后仍可能选中旧地址)。
-- 节点和所有 Actor 记录共用一份自动续期的 10 秒租约。异常退出后由 etcd 在租约过期时回收，实际可见时间受服务端过期检查影响。进程重启遇到 `etcd.ErrAlreadyRegistered` 时，先确认旧进程已下线并等待租约释放。
+- 节点和该节点的所有 Service Actor 记录共用一份自动续期的 5 秒租约。异常退出后由 etcd 在租约过期时回收，实际可见时间受服务端过期检查影响。进程重启遇到 `etcd.ErrAlreadyRegistered` 时，先确认旧进程已下线并等待租约释放。
 - 注册、注销和单次快照读取默认最多等待 5 秒，调用方可通过更短的 context 截止时间提前取消。etcd 不可用时注册和注销可能失败。内存查询会检查 context 是否已取消，缓存没有固定的过期时间。
 - 租约已经失效时，旧实例无法再更新同名节点的记录，写操作会返回 `addressbook.ErrLeaseLost`。当前实现不会自动重建已过期的注册。应退出旧实例并重新创建节点，重新注册需要恢复的动态 Actor。
 - 同一集群的 Actor ID 冲突返回 `core.ErrActorRegisterRepeat`，数量超限返回 `addressbook.ErrTypeLimit`，查询不到目标返回 `addressbook.ErrUnknownActor`。可使用 `errors.Is` 判断。
@@ -103,14 +106,15 @@ etcdctl --endpoints=10.0.0.11:2379 watch /scream/game/ --prefix
 
 ```bash
 go test -count=1 -v ./core/addressbook
-go test -count=1 -v -run "TestEtcdRemoteRouting|TestDynamicPicker|TestDiscoveryStartup" ./tests
+go test -count=1 -v -run "TestEtcdRemoteRouting|TestExplicitServiceRegistration|TestHashVirtualResolver|TestRegisterWhileExiting|TestDiscoveryStartup" ./tests
 go test -count=1 -timeout 150s ./3rd/etcd ./core/... ./tests/...
 ```
 
 | 用例 | 验证内容 |
 | --- | --- |
 | `TestPickNode` | 空节点集合、最低权重和同权重下的类型数量比较 |
-| `TestAddressBookCachedLookups` | 后加入的节点立即读取已有地址，断开 etcd 后五类查询和未命中仍由本地处理 |
+| `TestResolveHash` / `TestHashNodePortUpdates` | 节点排序、精确 ID 校验、端口边界和候选节点更新 |
+| `TestAddressBookCachedLookups` | 后加入的节点立即读取已有地址，断开 etcd 后六类查询和未命中仍由本地处理 |
 | `TestAddressBookWatchRecovery` | 快照和监听之间发生写入、历史压缩后重建、清理失效地址、恢复增量监听 |
 | `TestAddressCacheRevisionOrdering` | 本机读写、延迟提交与旧快照、同一版本的多个变更、同 ID 变更类型 |
 | `TestAddressBookLeaseExpiry` | 直接关闭客户端连接并停止续期，等待 etcd 自然回收节点和全部 Actor 索引 |
@@ -119,8 +123,10 @@ go test -count=1 -timeout 150s ./3rd/etcd ./core/... ./tests/...
 | `TestLostLeaseAndNodeReplacement` | 独立客户端撤销旧租约，检查所有关联键消失，同名节点接管后旧实例无法误删新记录 |
 | `TestAddressBookValidation` | 非法输入和取消请求 |
 | `TestEtcdRemoteRouting` | 首次远程 Send、按 ID 和通配符跨节点 Call、注销与退出后的查询 |
-| `TestDynamicPicker` | 两个节点负载不同时动态 Actor 实际落到低负载节点 |
-| `TestDiscoveryStartup` | 监听失败回滚、节点 ID 冲突和错误配置 |
+| `TestExplicitServiceRegistration` | 查询低负载节点后，在目标节点显式注册并保留指定 ID |
+| `TestHashVirtualResolver` | 哈希路由、本地与跨节点投递、节点退出后重新计算目标 |
+| `TestRegisterWhileExiting` | 两类 Actor 在本机完成退出后才允许复用 ID |
+| `TestDiscoveryStartup` | 端口冲突不写入 etcd、节点 ID 冲突释放端口、错误配置 |
 
 [地址簿测试](addressbook_test.go) 和[缓存测试](cache_test.go) 不初始化 Redis。[框架集成测试](../../tests/addressbook_test.go) 使用真实的本地 gRPC 连接。测试包内的 miniredis 供发布订阅相关用例使用。
 

@@ -157,9 +157,6 @@ type IActorLoader interface {
 	// Builder selects an actor from the factory and provides a builder
 	Builder(string, ISystem) IActorBuilder
 
-	// Pick selects an appropriate node for the actor builder to register
-	Pick(context.Context, IActorBuilder) error
-
 	AssignToNode(INode)
 }
 
@@ -178,7 +175,6 @@ type IActorBuilder interface {
 	WithType(string) IActorBuilder
 	WithOpt(string, string) IActorBuilder
 	Register(context.Context) (IActor, error)
-	Picker(context.Context) error
 }
 
 type ActorKind uint8

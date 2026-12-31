@@ -172,6 +172,9 @@ func TestAddressBookLeaseExpiry(t *testing.T) {
 	t.Cleanup(func() { _ = owner.Clear(context.Background()) })
 	require.NoError(t, owner.Register(ctx, "kind", "actor", 5))
 	waitForActor(t, observer, "actor", "worker")
+	lease, err := observer.sd.Cli.TimeToLive(ctx, owner.lease)
+	require.NoError(t, err)
+	require.Equal(t, int64(5), lease.GrantedTTL)
 	// Break the connection without revoking the lease to exercise actual TTL expiry
 	require.NoError(t, owner.sd.Cli.Close())
 	_, err = observer.GetByID(ctx, "actor")
@@ -194,6 +197,9 @@ func TestAddressBookValidation(t *testing.T) {
 
 	a := openBook(t, etcdtest.Start(t), "cluster", "a")
 	require.Error(t, a.Register(t.Context(), "", "id", 1))
+	for _, id := range []string{"", " ", "?", "~", "#", "*"} {
+		require.Error(t, a.Register(t.Context(), "chat", id, 1))
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	cancel()
 	err = a.Register(ctx, "kind", "id", 1)

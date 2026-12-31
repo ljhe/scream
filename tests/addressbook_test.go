@@ -19,12 +19,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func freePort(t testing.TB) int {
+func freePort(t testing.TB) uint16 {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
+	return listener.Addr().(*net.TCPAddr).AddrPort().Port()
 }
 
 func startDiscoveryNode(t *testing.T, endpoint, id string) core.INode {
@@ -86,27 +86,31 @@ func TestEtcdRemoteRouting(t *testing.T) {
 	require.ErrorIs(t, err, addressbook.ErrUnknownActor)
 	stopNode(b)
 	waitForService(t, a.System().AddressBook(), "worker", "")
-	_, err = a.System().AddressBook().GetByID(ctx, "sender_MockDynamicPicker")
+	_, err = a.System().AddressBook().GetByID(ctx, "sender_MockActorControl")
 	require.NoError(t, err)
 }
 
-func TestDynamicPicker(t *testing.T) {
+func TestExplicitServiceRegistration(t *testing.T) {
 	endpoint := etcdtest.Start(t)
 	a := startDiscoveryNode(t, endpoint, "heavy")
 	b := startDiscoveryNode(t, endpoint, "light")
 	ctx := t.Context()
-	waitForService(t, a.System().AddressBook(), "light_MockDynamicPicker", b.ID())
+	book := a.System().AddressBook()
+	waitForService(t, book, "light_MockActorControl", b.ID())
 	_, err := a.System().Loader("mockb").WithID("existing").Register(ctx)
 	require.NoError(t, err)
-	require.NoError(t, a.System().Loader("mockc").WithID("requested").Picker(ctx))
-	require.Eventually(t, func() bool {
-		actors, err := a.System().AddressBook().GetByType(ctx, "mockc")
-		if err != nil || len(actors) != 1 || actors[0].Node != b.ID() {
-			return false
-		}
-		_, err = b.System().FindActor(ctx, actors[0].ActorId)
-		return err == nil
-	}, 5*time.Second, 20*time.Millisecond)
+
+	target, err := book.GetLowWeightNodeForActor(ctx, "mockc")
+	require.NoError(t, err)
+	require.Equal(t, b.ID(), target.Node)
+	count, err := book.GetActorTypeCount(ctx, "mockc")
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	actor, err := b.System().Loader("mockc").WithID("requested").Register(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "requested", actor.ID())
+	waitForService(t, book, "requested", b.ID())
 }
 
 func TestDiscoveryStartup(t *testing.T) {
@@ -116,15 +120,29 @@ func TestDiscoveryStartup(t *testing.T) {
 	listener, err := net.Listen("tcp", ":0")
 	require.NoError(t, err)
 	defer listener.Close()
-	// A failed bind must release the node ID immediately
-	_, err = node.NewProcess(append(opts, core.NodeWithPort(listener.Addr().(*net.TCPAddr).Port))...)
+	// A failed bind must never publish a candidate into the hash routing table
+	observer, err := etcd.NewServiceDiscovery(endpoint)
+	require.NoError(t, err)
+	defer observer.Close()
+	before, err := observer.KV.Get(t.Context(), "/scream/default/nodes/one")
+	require.NoError(t, err)
+	_, err = node.NewProcess(append(opts, core.NodeWithPort(listener.Addr().(*net.TCPAddr).AddrPort().Port()))...)
 	require.Error(t, err)
+	after, err := observer.KV.Get(t.Context(), "/scream/default/nodes/one")
+	require.NoError(t, err)
+	require.Equal(t, before.Header.Revision, after.Header.Revision)
+
 	n, err := node.NewProcess(opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { stopNode(n) })
-	_, err = node.NewProcess(opts...)
+	// An etcd registration failure must release the port reserved for this node
+	port := freePort(t)
+	_, err = node.NewProcess(append(opts, core.NodeWithPort(port))...)
 	require.ErrorIs(t, err, etcd.ErrAlreadyRegistered)
 	require.Same(t, n, node.Get())
+	reused, err := net.ListenTCP("tcp", &net.TCPAddr{Port: int(port)})
+	require.NoError(t, err)
+	require.NoError(t, reused.Close())
 	_, err = node.NewProcess(append(opts, core.NodeWithEtcdEndpoints(""))...)
 	require.Error(t, err)
 }

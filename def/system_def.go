@@ -1,5 +1,7 @@
 package def
 
+import "strings"
+
 const (
 	// SymbolWildcard Wildcard symbol represents routing to any actor of this type
 	SymbolWildcard = "?"
@@ -16,3 +18,12 @@ const (
 	// If there are no actors of this type on the current node, it randomly selects from other nodes
 	SymbolLocalFirst = "~"
 )
+
+// IsExactActorID excludes blank IDs and reserved routing symbols
+func IsExactActorID(id string) bool {
+	switch id {
+	case SymbolWildcard, SymbolLocalFirst, SymbolGroup, SymbolAll:
+		return false
+	}
+	return strings.TrimSpace(id) != ""
+}

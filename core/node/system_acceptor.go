@@ -1,12 +1,14 @@
 package node
 
 import (
-	context "context"
-	fmt "fmt"
+	"context"
+	"errors"
+	"fmt"
 	"runtime"
 	"strconv"
 
 	"github.com/ljhe/scream/core"
+	"github.com/ljhe/scream/core/addressbook"
 	"github.com/ljhe/scream/lib/grpc"
 	"github.com/ljhe/scream/lib/span"
 	"github.com/ljhe/scream/lib/tracer"
@@ -15,7 +17,9 @@ import (
 	"github.com/opentracing/opentracing-go"
 
 	realgrpc "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	grpc_recovery "github.com/grpc-ecosystem/go-grpc-middleware/recovery"
 )
@@ -54,7 +58,7 @@ func recoverHandler(r interface{}) error {
 	return fmt.Errorf("[GRPC-SERVER RECOVER] err: %v stack: %s", err, buf)
 }
 
-func NewAcceptor(sys core.ISystem, port int, trac tracer.ITracer) (*Acceptor, error) {
+func NewAcceptor(sys core.ISystem, port uint16, trac tracer.ITracer) (*Acceptor, error) {
 
 	var unaryInterceptors []realgrpc.UnaryServerInterceptor
 
@@ -68,7 +72,7 @@ func NewAcceptor(sys core.ISystem, port int, trac tracer.ITracer) (*Acceptor, er
 
 	a := &Acceptor{
 		server: grpc.BuildServerWithOption(
-			grpc.WithServerListen(":"+strconv.Itoa(port)),
+			grpc.WithServerListen(":"+strconv.Itoa(int(port))),
 			grpc.WithServerGracefulStop(),
 			grpc.ServerRegisterHandler(func(s *realgrpc.Server) {
 				router.RegisterAcceptorServer(s, &listen{sys: sys})
@@ -79,7 +83,7 @@ func NewAcceptor(sys core.ISystem, port int, trac tracer.ITracer) (*Acceptor, er
 
 	err := a.server.Init()
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize acceptor server: %v", err)
+		return nil, fmt.Errorf("failed to initialize acceptor server: %w", err)
 	}
 
 	return a, nil
@@ -91,12 +95,17 @@ func (acceptor *Acceptor) Exit() {
 
 const sendMetadata = "scream-send"
 
+var errRemoteActorNotFound = status.Error(codes.NotFound, "scream: target actor not found")
+
 // Routing only accepts a concrete local target. A stale address must never cause another hop
 func (s *listen) Routing(ctx context.Context, req *router.RouteReq) (*router.RouteRes, error) {
 	if req == nil || req.Msg == nil || req.Msg.Header == nil {
 		return nil, fmt.Errorf("system: missing routing header")
 	}
 	actor, err := s.sys.FindActor(ctx, req.Msg.Header.TargetActorID)
+	if errors.Is(err, addressbook.ErrUnknownActor) {
+		return nil, errRemoteActorNotFound
+	}
 	if err != nil {
 		return nil, err
 	}

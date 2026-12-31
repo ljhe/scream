@@ -30,7 +30,7 @@ if err != nil {
 err = sd.DelServices(ctx, "services/game/node-1")
 ```
 
-注册使用默认 10 秒租约并在客户端存活期间自动续期。相同 key 已存在时通过 etcd 事务检测并返回 `ErrAlreadyRegistered`。删除不存在的 key 时返回 `ErrKeyNotFound`。显式删除会停止并撤销该 key 的租约；调用 `Close` 会停止续期并撤销剩余租约。
+注册使用默认 5 秒租约并在客户端存活期间自动续期。相同 key 已存在时通过 etcd 事务检测并返回 `ErrAlreadyRegistered`。删除不存在的 key 时返回 `ErrKeyNotFound`。显式删除会停止并撤销该 key 的租约；调用 `Close` 会停止续期并撤销剩余租约。
 
 `RegisterService` 是便捷方法，内部使用 5 秒操作超时。需要控制操作期限时使用 `RegisterServiceContext`。`DelServices` 和 `Watch` 使用调用方传入的 context。
 
@@ -74,7 +74,7 @@ err = sd.Watch(watchCtx, "services/game/", func(key string, value []byte) {
 
 ## 节点宕机后仍可能选中旧地址
 
-正常退出时，节点会主动撤销租约。突然宕机后，节点无法主动撤租，也无法继续续租。etcd 在租约过期后才会删除节点及其 Service Actor 记录，其他节点收到 Watch 删除事件后才会清理本地地址簿。默认租约为 10 秒，从宕机到缓存清理的实际时间还取决于最后一次续租、etcd 的过期检查和 Watch 同步延迟。
+正常退出时，节点会主动撤销租约。突然宕机后，节点无法主动撤租，也无法继续续租。etcd 在租约过期后才会删除节点及其 Service Actor 记录，其他节点收到 Watch 删除事件后才会清理本地地址簿。默认租约为 5 秒，从宕机到缓存清理的实际时间还取决于最后一次续租、etcd 的过期检查和 Watch 同步延迟。
 
 **当前影响**　从宕机到缓存清理期间，`Call` 和 `Send` 仍可能选中失效地址。即使主动查询 etcd，租约过期前也可能读到同一地址。gRPC 调用失败后，框架会把错误返回给调用方，后续请求仍可能选中该节点。
 
